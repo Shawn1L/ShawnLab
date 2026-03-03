@@ -1,0 +1,36 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store
+
+# Logs
+*.log
+
+# Model / artifacts
+*.pth
+*.pt
+*.npy
+*.pkl
+*.joblib
+quant_transformer/outputs/
+
+# Large market data
+data/data_daily/
+data/processed/
+artifacts/
+
+# Test/runtime cache
+.pytest_cache/
+pytest-cache-files-*/

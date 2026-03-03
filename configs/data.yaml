@@ -1,0 +1,10 @@
+raw_dir: data
+processed_dir: data/processed
+daily_raw_dir: data/data_daily
+benchmarks_dir: data/benchmarks
+partition: by_date
+universe:
+  min_history: 60
+  require_trading: true
+  exclude_st: true
+
