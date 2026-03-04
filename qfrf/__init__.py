@@ -1,4 +1,4 @@
-"""Path bridge so `import qfrf...` works in src-layout without installation."""
+"""Path bridge for src-layout package imports."""
 
 from pathlib import Path
 

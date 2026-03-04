@@ -34,3 +34,5 @@ artifacts/
 # Test/runtime cache
 .pytest_cache/
 pytest-cache-files-*/
+
+/tmp/

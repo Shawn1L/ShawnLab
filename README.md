@@ -1,20 +1,119 @@
-# QFRF Data Layer
+# QFRF 数据层
 
-## Data Layer Usage
+## 概览
 
-- Build processed data:
-  - `python scripts/build_processed_data.py --raw_dir data --out_dir data/processed`
-- Generate data quality report:
-  - `python scripts/data_quality_report.py --processed_dir data/processed --out artifacts/reports/data_quality.md`
-- Run pytest acceptance checks:
-  - `pytest -q`
+当前数据层采用两阶段架构：
 
-## Data Layer Assumptions
+1. `Baostock -> MySQL 原始层`
+2. `MySQL 原始层 -> Parquet 处理层`
 
-- `tradestatus == 1` is treated as tradable.
-- `isST == 1` is treated as ST; when `exclude_st=True`, ST symbols are excluded from universe.
-- Universe applies additional sanity filters: `volume > 0` and `close > 0`.
-- `min_history` means a symbol has at least `min_history` records up to and including that trade date.
-- Research calendar is the intersection of:
-  - benchmark calendar (prefer `000300`, fallback to `000001`)
-  - stock daily data calendar
+原始层更新与处理层导出解耦，可独立运行。
+
+## 当前功能
+
+### 1) 原始数据入库（Baostock -> MySQL）
+
+脚本：
+
+- `python scripts/ingest_raw_to_mysql.py --mode incremental`
+- `python scripts/ingest_raw_to_mysql.py --mode full`
+
+行为：
+
+- 入库表：
+  - `daily_quotes_raw`
+  - `benchmarks_raw`
+- `incremental` 模式：
+  - 默认更新最近 7 天（可用 `--start/--end` 覆盖）
+  - 主键冲突直接跳过（`INSERT IGNORE`）
+- `full` 模式：
+  - 从零重建
+- 终端实时进度：
+  - 已完成/总数
+  - 成功/失败数
+  - 平均每只耗时
+  - ETA
+
+### 2) 处理层导出（MySQL -> Parquet）
+
+脚本：
+
+- `python scripts/export_processed_from_mysql.py --out_dir data/processed`
+
+输出：
+
+- `data/processed/daily_by_date/date=YYYY-MM-DD/part-00000.parquet`
+- `data/processed/calendar.parquet`
+- `data/processed/universe/date=YYYY-MM-DD.parquet`
+- `data/processed/reconcile.json`
+
+### 3) 统一读取 API（MySQL 后端）
+
+实现文件：`src/qfrf/data/api.py`
+
+- `get_calendar(start, end)`
+- `get_universe(date, min_history=60, exclude_st=True, require_trading=True, mode="error")`
+- `load_daily(symbols, start, end, fields=None)`
+
+### 4) 数据质量与测试
+
+质量报告：
+
+- `python scripts/data_quality_report.py --processed_dir data/processed --out artifacts/reports/data_quality.md`
+
+验收测试：
+
+- `pytest -q`
+
+## 当前业务假设
+
+- `tradestatus == 1` 视为可交易。
+- `isST == 1` 视为 ST。
+- Universe 过滤规则包括：
+  - 最小历史长度（`min_history`）
+  - 可选 ST 剔除
+  - 可选交易状态要求
+  - `volume > 0` 且 `close > 0`
+- 研究日历为交集：
+  - 基准日历（优先 `sh.000300`，回退 `sh.000001`）
+  - 个股交易日
+
+## 仓库结构（数据层）
+
+- `configs/data.yaml`：路径与 MySQL 配置
+- `src/qfrf/common/`：配置与日志
+- `src/qfrf/data/`：
+  - `ingest_raw_to_mysql.py`（原始入库）
+  - `export_processed_from_mysql.py`（处理层导出）
+  - `api.py`（数据读取接口）
+  - `schema.py`（字段映射/标准化）
+- `scripts/`：
+  - `ingest_raw_to_mysql.py`
+  - `export_processed_from_mysql.py`
+  - `data_quality_report.py`
+- `tests/data/`：数据层测试集
+
+## 后续开发方向
+
+1. 扩展数据域：
+- 行业分类
+- 公司行为（分红/送转/配股/拆并）
+- 财务与因子数据
+
+2. 建立完整复权体系：
+- 存储每日复权因子
+- 支持原始价 / 前复权 / 后复权统一视图
+
+3. 增强入库稳定性：
+- 标的级断点续传
+- 失败队列与持久化重试
+- 更稳健的网络重试/退避策略
+
+4. 优化存储与查询性能：
+- MySQL 批量写入策略优化
+- 大表分区策略
+- Parquet 压缩与布局优化
+
+5. 强化质量治理：
+- 异常检测（分布漂移、停更、空值趋势）
+- 自动生成质量报告与 CI 闸门

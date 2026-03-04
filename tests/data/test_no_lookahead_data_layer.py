@@ -18,13 +18,18 @@ def test_no_lookahead_data_layer(universe_root):
             continue
 
         sample_symbols = sorted(universe)[:20]
-        for sym in sample_symbols:
-            hist = load_daily([sym], start="1990-01-01", end=date_str, fields=["close"])
-            assert not hist.empty, f"{sym} appears in universe on {date_str} but has no history up to date"
-            max_date = pd.to_datetime(hist["date"]).max()
-            assert max_date <= date_ts, f"lookahead detected for {sym}: {max_date} > {date_ts}"
+        hist = load_daily(sample_symbols, start="1990-01-01", end=date_str, fields=["close"])
+        assert not hist.empty, f"universe on {date_str} but no history returned"
+
+        sym_in_hist = set(hist["symbol"].astype(str).unique().tolist()) if "symbol" in hist.columns else set()
+        missing = sorted(set(sample_symbols) - sym_in_hist)
+        assert not missing, f"symbols missing history up to {date_str}: {missing[:5]}"
+
+        max_dates = hist.groupby("symbol", as_index=False)["date"].max()
+        max_dates["date"] = pd.to_datetime(max_dates["date"])
+        bad = max_dates[max_dates["date"] > date_ts]
+        assert bad.empty, f"lookahead detected for {len(bad)} symbols on {date_str}"
 
         future = load_daily(sample_symbols, start=(date_ts + pd.Timedelta(days=1)), end=(date_ts + pd.Timedelta(days=5)))
         if not future.empty:
             assert (pd.to_datetime(future["date"]) > date_ts).all()
-
