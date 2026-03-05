@@ -23,6 +23,7 @@
 - 入库表：
   - `daily_quotes_raw`
   - `benchmarks_raw`
+  - `dividend_events_raw`（分红送转事件，新增）
 - `incremental` 模式：
   - 默认更新最近 7 天（可用 `--start/--end` 覆盖）
   - 主键冲突直接跳过（`INSERT IGNORE`）
@@ -39,6 +40,22 @@
 脚本：
 
 - `python scripts/export_processed_from_mysql.py --out_dir data/processed`
+
+分红送转事件入库（新增）：
+
+- `python scripts/ingest_dividend_events_to_mysql.py --mode incremental --year_type operate`
+- 断点续跑（默认开启）：
+  - checkpoint 表：`dividend_events_checkpoint`
+  - 重启同命令会自动跳过已完成 `code-year-year_type` 任务
+  - 如需重置断点：追加 `--reset_checkpoint`
+
+复权因子构建（新增）：
+
+- `python scripts/build_adj_factor_daily.py --mode incremental --adj_type backward`
+- 产出表：`adj_factor_daily(date, code, adj_factor)`
+- 口径支持：
+  - `backward`：后复权（默认，回测与因子计算建议使用）
+  - `forward`：前复权
 
 输出：
 
