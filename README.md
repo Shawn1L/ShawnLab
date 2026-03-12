@@ -29,6 +29,9 @@
   - 主键冲突直接跳过（`INSERT IGNORE`）
 - `full` 模式：
   - 从零重建
+- 断点续跑（默认开启）：
+  - checkpoint 文件：`artifacts/ingestion_checkpoints/*.json`
+  - 同一组参数重复运行会自动跳过已完成任务
 - 终端实时进度：
   - 已完成/总数
   - 成功/失败数
@@ -39,7 +42,16 @@
 
 脚本：
 
-- `python scripts/export_processed_from_mysql.py --out_dir data/processed`
+- `python scripts/export_processed_from_mysql.py --mode incremental --out_dir data/processed`
+- `python scripts/export_processed_from_mysql.py --mode full --out_dir data/processed`
+
+行为：
+
+- `incremental` 模式：
+  - 默认基于 `out_dir` 已存在产物增量导出（从最后一个已导出日期的下一天开始）
+  - 如需回补/重刷区间：显式传 `--start/--end`（会重写该区间的分区文件）
+- `full` 模式：
+  - 清空并全量重建 `out_dir` 下的处理层产物
 
 分红送转事件入库（新增）：
 
@@ -81,6 +93,24 @@
 验收测试：
 
 - `pytest -q`
+
+## 定时任务（Cron）
+
+新增脚本：
+
+- `scripts/cron_update_db.sh`
+
+脚本会按顺序执行以下增量更新：
+
+1. `ingest_raw_to_mysql.py`
+2. `ingest_dividend_events_to_mysql.py`
+3. `build_adj_factor_daily.py`
+
+每天 21:00 执行示例（Linux crontab）：
+
+```bash
+0 21 * * * /path/to/repo/scripts/cron_update_db.sh >> /path/to/repo/artifacts/logs/cron_update_db.log 2>&1
+```
 
 ## 当前业务假设
 

@@ -1,10 +1,13 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
+import hashlib
+import json
 import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Iterable, List, Optional, Sequence
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Set
 
 import baostock as bs
 import pandas as pd
@@ -93,6 +96,119 @@ class BuildStats:
             "elapsed_seconds": round(self.elapsed_seconds, 3),
             "build_timestamp_utc": self.build_timestamp_utc,
         }
+
+
+def _checkpoint_signature(
+    mode: str,
+    start: Optional[str],
+    end: str,
+    frequency: str,
+    adjustflag: str,
+    daily_symbols: Optional[Sequence[str]],
+    benchmark_symbols: Optional[Sequence[str]],
+    max_symbols: int,
+) -> Dict[str, object]:
+    daily = sorted({str(s).strip() for s in (daily_symbols or []) if str(s).strip()})
+    bench = sorted({str(s).strip() for s in (benchmark_symbols or []) if str(s).strip()})
+    return {
+        "mode": str(mode).lower(),
+        "start": str(start) if start is not None else None,
+        "end": str(end),
+        "frequency": str(frequency),
+        "adjustflag": str(adjustflag),
+        "daily_symbols": daily or None,
+        "benchmark_symbols": bench or None,
+        "max_symbols": int(max_symbols),
+    }
+
+
+def _signature_hash(signature: Dict[str, object]) -> str:
+    payload = json.dumps(signature, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class CheckpointStore:
+    def __init__(self, path: Path, signature: Dict[str, object], enabled: bool = True, flush_every: int = 50) -> None:
+        self.path = path
+        self.signature = signature
+        self.enabled = enabled
+        self.flush_every = max(1, int(flush_every))
+        self._dirty = 0
+        self.state: Dict[str, object] = {
+            "version": 1,
+            "signature": signature,
+            "daily_done": [],
+            "benchmark_done": [],
+            "daily_failed": {},
+            "benchmark_failed": {},
+            "updated_at_utc": "",
+        }
+        if enabled:
+            self._load_or_init()
+
+    def _load_or_init(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        if payload.get("signature") != self.signature:
+            return
+        self.state.update(payload)
+
+    def done_set(self, kind: str) -> Set[str]:
+        key = "daily_done" if kind == "daily" else "benchmark_done"
+        items = self.state.get(key, [])
+        if not isinstance(items, list):
+            return set()
+        return {str(x) for x in items if str(x).strip()}
+
+    def mark_done(self, kind: str, code: str) -> None:
+        if not self.enabled:
+            return
+        done_key = "daily_done" if kind == "daily" else "benchmark_done"
+        failed_key = "daily_failed" if kind == "daily" else "benchmark_failed"
+        items = self.done_set(kind)
+        c = str(code).strip()
+        if c and c not in items:
+            items.add(c)
+            self.state[done_key] = sorted(items)
+        failed_map = self.state.get(failed_key, {})
+        if isinstance(failed_map, dict) and c in failed_map:
+            failed_map.pop(c, None)
+            self.state[failed_key] = failed_map
+        self._touch()
+
+    def mark_failed(self, kind: str, code: str, error: str) -> None:
+        if not self.enabled:
+            return
+        key = "daily_failed" if kind == "daily" else "benchmark_failed"
+        failed_map = self.state.get(key, {})
+        if not isinstance(failed_map, dict):
+            failed_map = {}
+        failed_map[str(code).strip()] = str(error)[:300]
+        self.state[key] = failed_map
+        self._touch()
+
+    def _touch(self) -> None:
+        self.state["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        self._dirty += 1
+        if self._dirty >= self.flush_every:
+            self.flush(force=True)
+
+    def flush(self, force: bool = False) -> None:
+        if not self.enabled:
+            return
+        if not force and self._dirty <= 0:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.path.with_name(f"{self.path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        tmp_path.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp_path), str(self.path))
+        self._dirty = 0
 
 
 def _parse_date(value: str) -> datetime:
@@ -402,6 +518,10 @@ def build_processed_data(
     login_retries: int = 3,
     retry_wait: float = 2.0,
     query_retries: int = 2,
+    checkpoint_enabled: bool = True,
+    checkpoint_dir: str | Path = "artifacts/ingestion_checkpoints",
+    checkpoint_flush_every: int = 50,
+    resume: bool = True,
 ) -> Dict[str, object]:
     """
     Build data directly from Baostock into MySQL.
@@ -412,8 +532,6 @@ def build_processed_data(
     """
     if mode.lower() not in {"full", "incremental"}:
         raise ValueError("mode must be 'full' or 'incremental'")
-    if workers and workers > 1:
-        workers = 1
 
     logger = init_logger("qfrf.data.build.mysql")
     t0 = time.time()
@@ -436,6 +554,25 @@ def build_processed_data(
         start = default_start
         stats.start = default_start
 
+    signature = _checkpoint_signature(
+        mode=mode,
+        start=start,
+        end=end_date,
+        frequency=frequency,
+        adjustflag=adjustflag,
+        daily_symbols=daily_symbols,
+        benchmark_symbols=benchmark_symbols,
+        max_symbols=max_symbols,
+    )
+    sig_hash = _signature_hash(signature)[:10]
+    checkpoint_path = Path(checkpoint_dir) / f"{mode.lower()}_{end_date}_{sig_hash}.json"
+    checkpoint = CheckpointStore(
+        path=checkpoint_path,
+        signature=signature,
+        enabled=bool(checkpoint_enabled),
+        flush_every=int(checkpoint_flush_every),
+    )
+
     login_rs = _login_with_retry(retries=login_retries, retry_wait=retry_wait)
     if login_rs.error_code != "0":
         raise RuntimeError(f"baostock login failed: {login_rs.error_code} {login_rs.error_msg}")
@@ -445,7 +582,7 @@ def build_processed_data(
             _ensure_tables(conn)
             _truncate_if_full(conn, mode)
 
-        with engine.begin() as conn:
+        with engine.connect() as conn:
             if daily_symbols:
                 daily_codes = sorted(set(str(s).strip() for s in daily_symbols if str(s).strip()))
                 daily_codes = [c for c in daily_codes if _is_a_share_code(c)]
@@ -491,9 +628,27 @@ def build_processed_data(
                     continue
                 bench_plan.append((code, sdate))
 
-            total_tasks = len(daily_plan) + len(bench_plan)
-            done_tasks = 0
+            skipped_daily = 0
+            skipped_bench = 0
+            if resume and checkpoint_enabled:
+                daily_done = checkpoint.done_set("daily")
+                bench_done = checkpoint.done_set("benchmark")
+                if daily_done:
+                    before = len(daily_plan)
+                    daily_plan = [(c, s) for (c, s) in daily_plan if c not in daily_done]
+                    skipped_daily = before - len(daily_plan)
+                if bench_done:
+                    before = len(bench_plan)
+                    bench_plan = [(c, s) for (c, s) in bench_plan if c not in bench_done]
+                    skipped_bench = before - len(bench_plan)
+
+            total_tasks = len(daily_plan) + len(bench_plan) + skipped_daily + skipped_bench
+            done_tasks = skipped_daily + skipped_bench
             progress_t0 = time.perf_counter()
+            try:
+                conn.commit()
+            except Exception:
+                pass
 
             login_rs = _login_with_retry(retries=login_retries, retry_wait=retry_wait)
             if login_rs.error_code != "0":
@@ -514,29 +669,37 @@ def build_processed_data(
                         )
                         daily_query_seconds += time.perf_counter() - t_query
                         if df.empty:
+                            checkpoint.mark_done("daily", code)
                             continue
                         t_norm = time.perf_counter()
                         df = _normalize_df(df, DAILY_FIELDS)
                         daily_normalize_seconds += time.perf_counter() - t_norm
                         if df.empty:
+                            checkpoint.mark_done("daily", code)
                             continue
                         t_upsert = time.perf_counter()
                         if mode.lower() == "incremental":
                             written = _insert_ignore_dataframe(conn, "daily_quotes_raw", df, DAILY_FIELDS)
                         else:
                             written = _upsert_dataframe(conn, "daily_quotes_raw", df, DAILY_FIELDS)
+                        try:
+                            conn.commit()
+                        except Exception:
+                            pass
                         daily_upsert_seconds += time.perf_counter() - t_upsert
                         stats.daily_symbols_updated += 1
                         stats.daily_rows_fetched += written
+                        checkpoint.mark_done("daily", code)
                     except Exception as exc:
                         stats.failed_symbols += 1
                         logger.error("daily fetch failed for %s: %s", code, exc)
+                        checkpoint.mark_failed("daily", code, str(exc))
                     finally:
                         done_tasks += 1
                         _print_progress(
                             done=done_tasks,
                             total=total_tasks,
-                            ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated,
+                            ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
                             failed=stats.failed_symbols,
                             elapsed_seconds=time.perf_counter() - progress_t0,
                             prefix="Loading",
@@ -571,29 +734,37 @@ def build_processed_data(
                         )
                         bench_query_seconds += time.perf_counter() - t_query
                         if df.empty:
+                            checkpoint.mark_done("benchmark", code)
                             continue
                         t_norm = time.perf_counter()
                         df = _normalize_df(df, BENCH_FIELDS)
                         bench_normalize_seconds += time.perf_counter() - t_norm
                         if df.empty:
+                            checkpoint.mark_done("benchmark", code)
                             continue
                         t_upsert = time.perf_counter()
                         if mode.lower() == "incremental":
                             written = _insert_ignore_dataframe(conn, "benchmarks_raw", df, BENCH_FIELDS)
                         else:
                             written = _upsert_dataframe(conn, "benchmarks_raw", df, BENCH_FIELDS)
+                        try:
+                            conn.commit()
+                        except Exception:
+                            pass
                         bench_upsert_seconds += time.perf_counter() - t_upsert
                         stats.benchmark_symbols_updated += 1
                         stats.benchmark_rows_fetched += written
+                        checkpoint.mark_done("benchmark", code)
                     except Exception as exc:
                         stats.failed_symbols += 1
                         logger.error("benchmark fetch failed for %s: %s", code, exc)
+                        checkpoint.mark_failed("benchmark", code, str(exc))
                     finally:
                         done_tasks += 1
                         _print_progress(
                             done=done_tasks,
                             total=total_tasks,
-                            ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated,
+                            ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
                             failed=stats.failed_symbols,
                             elapsed_seconds=time.perf_counter() - progress_t0,
                             prefix="Loading",
@@ -601,6 +772,10 @@ def build_processed_data(
             finally:
                 bs.logout()
     finally:
+        try:
+            checkpoint.flush(force=True)
+        except Exception:
+            pass
         try:
             bs.logout()
         except Exception:
@@ -616,6 +791,12 @@ def build_processed_data(
         "bench_query_seconds": round(bench_query_seconds, 3),
         "bench_normalize_seconds": round(bench_normalize_seconds, 3),
         "bench_upsert_seconds": round(bench_upsert_seconds, 3),
+    }
+    out["checkpoint"] = {
+        "enabled": bool(checkpoint_enabled),
+        "resume": bool(resume),
+        "path": str(checkpoint_path),
+        "signature_hash": sig_hash,
     }
     logger.info("build finished: %s", out)
     return out

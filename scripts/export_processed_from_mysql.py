@@ -13,6 +13,7 @@ from qfrf.data.export_processed_from_mysql import build_processed_from_mysql
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Build processed parquet artifacts from MySQL source tables.")
+    parser.add_argument("--mode", choices=["full", "incremental"], default="incremental")
     parser.add_argument("--out_dir", default="data/processed")
     parser.add_argument("--start", default=None, help="YYYY-MM-DD")
     parser.add_argument("--end", default=None, help="YYYY-MM-DD")
@@ -32,6 +33,7 @@ def main():
 
     stats = build_processed_from_mysql(
         out_dir=args.out_dir,
+        mode=args.mode,
         start=args.start,
         end=args.end,
         min_history=args.min_history,
