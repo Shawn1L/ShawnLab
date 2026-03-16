@@ -1,6 +1,5 @@
 ﻿from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,10 +7,10 @@ from typing import Dict, Optional, Sequence
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
-from qfrf.common.config import load_configs
 from qfrf.common.logging import init_logger
+from qfrf.common.mysql import mysql_engine
 
 ADJ_TYPE_BACKWARD = "backward"  # 后复权
 ADJ_TYPE_FORWARD = "forward"  # 前复权
@@ -43,26 +42,6 @@ class AdjBuildStats:
             "rows_written": self.rows_written,
             "elapsed_seconds": round(self.elapsed_seconds, 3),
         }
-
-
-def _mysql_cfg() -> Dict[str, object]:
-    cfg = load_configs()
-    mysql_cfg = cfg.get("mysql", {}) if isinstance(cfg, dict) else {}
-    if not isinstance(mysql_cfg, dict):
-        mysql_cfg = {}
-    return {
-        "host": os.getenv("MYSQL_HOST", str(mysql_cfg.get("host", "127.0.0.1"))),
-        "port": int(os.getenv("MYSQL_PORT", str(mysql_cfg.get("port", 3306)))),
-        "user": os.getenv("MYSQL_USER", str(mysql_cfg.get("user", "root"))),
-        "password": os.getenv("MYSQL_PASSWORD", str(mysql_cfg.get("password", ""))),
-        "database": os.getenv("MYSQL_DB", str(mysql_cfg.get("database", "qfrf_daily_bucket"))),
-    }
-
-
-def _engine():
-    c = _mysql_cfg()
-    url = f"mysql+pymysql://{c['user']}:{c['password']}@{c['host']}:{c['port']}/{c['database']}?charset=utf8mb4"
-    return create_engine(url, pool_pre_ping=True, future=True)
 
 
 def _to_date_str(v: Optional[str]) -> Optional[str]:
@@ -443,7 +422,7 @@ def build_adj_factor_daily(
         calendar_table=calendar_table,
     )
 
-    engine = _engine()
+    engine = mysql_engine()
     with engine.begin() as conn:
         if not _table_exists(conn, daily_table):
             raise ValueError(f"daily table not found: {daily_table}")

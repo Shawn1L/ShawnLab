@@ -26,9 +26,8 @@ Thumbs.db
 *.joblib
 quant_transformer/outputs/
 
-# Large market data
-data/data_daily/
-data/processed/
+# Large market data (repo root only)
+/data/
 artifacts/
 
 # Test/runtime cache

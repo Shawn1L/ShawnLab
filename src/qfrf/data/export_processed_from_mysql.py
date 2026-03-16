@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,30 +9,10 @@ from pathlib import Path
 from typing import Dict, Optional, Sequence
 
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
-from qfrf.common.config import load_configs
 from qfrf.common.logging import init_logger
-
-
-def _mysql_cfg() -> Dict[str, object]:
-    cfg = load_configs()
-    mysql_cfg = cfg.get("mysql", {}) if isinstance(cfg, dict) else {}
-    if not isinstance(mysql_cfg, dict):
-        mysql_cfg = {}
-    return {
-        "host": os.getenv("MYSQL_HOST", str(mysql_cfg.get("host", "127.0.0.1"))),
-        "port": int(os.getenv("MYSQL_PORT", str(mysql_cfg.get("port", 3306)))),
-        "user": os.getenv("MYSQL_USER", str(mysql_cfg.get("user", "root"))),
-        "password": os.getenv("MYSQL_PASSWORD", str(mysql_cfg.get("password", ""))),
-        "database": os.getenv("MYSQL_DB", str(mysql_cfg.get("database", "qfrf_daily_bucket"))),
-    }
-
-
-def _engine():
-    c = _mysql_cfg()
-    url = f"mysql+pymysql://{c['user']}:{c['password']}@{c['host']}:{c['port']}/{c['database']}?charset=utf8mb4"
-    return create_engine(url, pool_pre_ping=True, future=True)
+from qfrf.common.mysql import mysql_engine
 
 
 def _ensure_clean_dir(path: Path) -> None:
@@ -189,7 +168,7 @@ def build_processed_from_mysql(
         "auto_incremental": bool(auto_incremental),
     }
 
-    engine = _engine()
+    engine = mysql_engine()
     history_count: Dict[str, int] = {}
     all_symbols = set()
     written_stock_dates: list[str] = []

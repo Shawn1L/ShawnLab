@@ -1,7 +1,6 @@
 ﻿from __future__ import annotations
 
 import hashlib
-import os
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -9,10 +8,11 @@ from typing import Dict, List, Optional, Sequence
 
 import baostock as bs
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
-from qfrf.common.config import load_configs
 from qfrf.common.logging import init_logger
+from qfrf.common.mysql import mysql_engine
+from qfrf.common.stock import is_a_share_code, iter_baostock_rs, resolve_a_share_stock_list
 
 DEFAULT_START_YEAR = 2000
 
@@ -70,49 +70,6 @@ class DividendBuildStats:
             "failed_tasks": self.failed_tasks,
             "elapsed_seconds": round(self.elapsed_seconds, 3),
         }
-
-
-def _mysql_cfg() -> Dict[str, object]:
-    cfg = load_configs()
-    mysql_cfg = cfg.get("mysql", {}) if isinstance(cfg, dict) else {}
-    if not isinstance(mysql_cfg, dict):
-        mysql_cfg = {}
-    return {
-        "host": os.getenv("MYSQL_HOST", str(mysql_cfg.get("host", "127.0.0.1"))),
-        "port": int(os.getenv("MYSQL_PORT", str(mysql_cfg.get("port", 3306)))),
-        "user": os.getenv("MYSQL_USER", str(mysql_cfg.get("user", "root"))),
-        "password": os.getenv("MYSQL_PASSWORD", str(mysql_cfg.get("password", ""))),
-        "database": os.getenv("MYSQL_DB", str(mysql_cfg.get("database", "qfrf_daily_bucket"))),
-    }
-
-
-def _engine():
-    c = _mysql_cfg()
-    url = f"mysql+pymysql://{c['user']}:{c['password']}@{c['host']}:{c['port']}/{c['database']}?charset=utf8mb4"
-    return create_engine(url, pool_pre_ping=True, future=True)
-
-
-def _iter_rs(rs) -> pd.DataFrame:
-    rows: List[List[str]] = []
-    while rs.error_code == "0" and rs.next():
-        rows.append(rs.get_row_data())
-    return pd.DataFrame(rows, columns=rs.fields)
-
-
-def _is_a_share_code(code: str) -> bool:
-    c = str(code).strip().lower()
-    return (
-        c.startswith("sh.600")
-        or c.startswith("sh.601")
-        or c.startswith("sh.603")
-        or c.startswith("sh.605")
-        or c.startswith("sh.688")
-        or c.startswith("sz.000")
-        or c.startswith("sz.001")
-        or c.startswith("sz.002")
-        or c.startswith("sz.003")
-        or c.startswith("sz.300")
-    )
 
 
 def _ensure_table(conn, table_name: str) -> None:
@@ -349,23 +306,7 @@ def _upsert_dataframe(conn, table_name: str, df: pd.DataFrame, columns: Sequence
 def _existing_codes(conn, daily_table: str = "daily_quotes_raw") -> List[str]:
     rows = conn.execute(text(f"SELECT DISTINCT `code` FROM {daily_table} ORDER BY `code`"))
     codes = [str(r[0]) for r in rows if r and r[0] is not None]
-    return [c for c in codes if _is_a_share_code(c)]
-
-
-def _resolve_stock_list(end_date: str, fallback_days: int = 10) -> List[str]:
-    end_dt = datetime.strptime(end_date, "%Y-%m-%d")
-    for i in range(fallback_days):
-        probe = (end_dt - pd.Timedelta(days=i)).strftime("%Y-%m-%d")
-        rs = bs.query_all_stock(probe)
-        if rs.error_code != "0":
-            continue
-        df = _iter_rs(rs)
-        if df.empty or "code" not in df.columns:
-            continue
-        codes = [c for c in df["code"].astype(str).tolist() if _is_a_share_code(c)]
-        if codes:
-            return sorted(set(codes))
-    return []
+    return [c for c in codes if is_a_share_code(c)]
 
 
 def _query_dividend(code: str, year: int, year_type: str, retries: int = 2, retry_wait: float = 1.5) -> pd.DataFrame:
@@ -375,7 +316,7 @@ def _query_dividend(code: str, year: int, year_type: str, retries: int = 2, retr
             rs = bs.query_dividend_data(code=code, year=str(year), yearType=year_type)
             if rs.error_code != "0":
                 raise RuntimeError(f"query_dividend_data failed: {rs.error_code} {rs.error_msg}")
-            return _iter_rs(rs)
+            return iter_baostock_rs(rs)
         except Exception as exc:
             last_exc = exc
             if i < retries - 1:
@@ -432,7 +373,7 @@ def build_dividend_events_raw(
     if lg.error_code != "0":
         raise RuntimeError(f"baostock login failed: {lg.error_code} {lg.error_msg}")
 
-    engine = _engine()
+    engine = mysql_engine()
     columns = [
         "event_id",
         "code",
@@ -473,13 +414,13 @@ def build_dividend_events_raw(
         with engine.connect() as conn:
             if symbols:
                 codes = sorted(set(str(s).strip() for s in symbols if str(s).strip()))
-                codes = [c for c in codes if _is_a_share_code(c)]
+                codes = [c for c in codes if is_a_share_code(c)]
             else:
                 codes = _existing_codes(conn)
 
             if not codes:
                 # fallback to query_all_stock when daily table is empty
-                codes = _resolve_stock_list(end_date=datetime.today().strftime("%Y-%m-%d"))
+                codes = resolve_a_share_stock_list(end_date=datetime.today().strftime("%Y-%m-%d"))
 
             if max_symbols and max_symbols > 0:
                 codes = codes[:max_symbols]

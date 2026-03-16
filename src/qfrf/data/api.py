@@ -1,28 +1,12 @@
 from __future__ import annotations
 
-import os
 from functools import lru_cache
 from typing import List
 
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
-from qfrf.common.config import load_configs
-
-
-def _mysql_config() -> dict:
-    cfg = load_configs()
-    mysql_cfg = cfg.get("mysql", {}) if isinstance(cfg, dict) else {}
-    if not isinstance(mysql_cfg, dict):
-        mysql_cfg = {}
-
-    return {
-        "host": os.getenv("MYSQL_HOST", str(mysql_cfg.get("host", "127.0.0.1"))),
-        "port": int(os.getenv("MYSQL_PORT", str(mysql_cfg.get("port", 3306)))),
-        "user": os.getenv("MYSQL_USER", str(mysql_cfg.get("user", "root"))),
-        "password": os.getenv("MYSQL_PASSWORD", str(mysql_cfg.get("password", ""))),
-        "database": os.getenv("MYSQL_DB", str(mysql_cfg.get("database", "qfrf_daily_bucket"))),
-    }
+from qfrf.common.mysql import mysql_engine
 
 
 @lru_cache(maxsize=1)
@@ -34,9 +18,7 @@ def _engine():
             "MySQL backend requires `pymysql`. Install it with: pip install pymysql"
         ) from exc
 
-    c = _mysql_config()
-    url = f"mysql+pymysql://{c['user']}:{c['password']}@{c['host']}:{c['port']}/{c['database']}?charset=utf8mb4"
-    return create_engine(url, pool_pre_ping=True, future=True)
+    return mysql_engine()
 
 
 def _to_date_str(value) -> str:
@@ -87,6 +69,8 @@ def _common_calendar_df(conn) -> pd.DataFrame:
 
 def _resolve_trade_date(conn, date, mode: str) -> str:
     date_str = _to_date_str(date)
+    if mode == "assume_trading":
+        return date_str
     calendar = _common_calendar_df(conn)
     if calendar.empty:
         raise ValueError("Common calendar is empty")
@@ -273,3 +257,48 @@ def load_daily(symbols, start, end, fields=None) -> pd.DataFrame:
     df = df.sort_values(["date", "symbol"]).reset_index(drop=True)
     return df[selected_columns]
 
+
+def load_adj_factor(symbols, start, end) -> pd.DataFrame:
+    """
+    Load adj_factor from MySQL within [start, end].
+    Output columns are normalized to: trade_date, ts_code, adj_factor.
+    """
+    start_str = _to_date_str(start)
+    end_str = _to_date_str(end)
+
+    params = {"start_date": start_str, "end_date": end_str}
+    where_sql = "WHERE `date` BETWEEN :start_date AND :end_date"
+    if symbols:
+        placeholders = []
+        for i, sym in enumerate(symbols):
+            key = f"sym_{i}"
+            params[key] = str(sym)
+            placeholders.append(f":{key}")
+        if placeholders:
+            where_sql += f" AND `code` IN ({', '.join(placeholders)})"
+
+    sql = text(
+        f"""
+        SELECT
+            `date` AS trade_date,
+            `code` AS ts_code,
+            `adj_factor` AS adj_factor
+        FROM adj_factor_daily
+        {where_sql}
+        ORDER BY `date`, `code`
+        """
+    )
+
+    with _engine().connect() as conn:
+        df = pd.read_sql_query(sql, conn, params=params)
+
+    if df.empty:
+        return pd.DataFrame(columns=["trade_date", "ts_code", "adj_factor"])
+
+    df["trade_date"] = pd.to_datetime(df["trade_date"], errors="coerce")
+    df["ts_code"] = df["ts_code"].astype(str)
+    df["adj_factor"] = pd.to_numeric(df["adj_factor"], errors="coerce")
+    df = df.dropna(subset=["trade_date", "ts_code"])
+    df = df.drop_duplicates(subset=["trade_date", "ts_code"], keep="last")
+    df = df.sort_values(["trade_date", "ts_code"]).reset_index(drop=True)
+    return df[["trade_date", "ts_code", "adj_factor"]]

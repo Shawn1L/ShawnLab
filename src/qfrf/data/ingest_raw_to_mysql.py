@@ -2,19 +2,20 @@
 
 import hashlib
 import json
-import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set
+from typing import Dict, Iterable, List, Optional, Sequence
 
 import baostock as bs
 import pandas as pd
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
-from qfrf.common.config import load_configs
 from qfrf.common.logging import init_logger
+from qfrf.common.mysql import mysql_engine
+from qfrf.common.stock import is_a_share_code, iter_baostock_rs, resolve_a_share_stock_list
+from qfrf.common.checkpoint import CheckpointStore
 
 DAILY_FIELDS = [
     "date",
@@ -47,6 +48,8 @@ def _print_progress(
     ok: int,
     failed: int,
     elapsed_seconds: float,
+    *,
+    avg_done: int | None = None,
     prefix: str = "Progress",
 ) -> None:
     if total <= 0:
@@ -55,7 +58,8 @@ def _print_progress(
     ratio = min(max(done / total, 0.0), 1.0)
     filled = int(width * ratio)
     bar = "#" * filled + "-" * (width - filled)
-    avg = (elapsed_seconds / done) if done > 0 else 0.0
+    base_done = int(done) if avg_done is None else int(avg_done)
+    avg = (elapsed_seconds / base_done) if base_done > 0 else 0.0
     eta = avg * (total - done)
     msg = (
         f"\r{prefix} [{bar}] {done}/{total} ({ratio * 100:6.2f}%) "
@@ -127,123 +131,12 @@ def _signature_hash(signature: Dict[str, object]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-class CheckpointStore:
-    def __init__(self, path: Path, signature: Dict[str, object], enabled: bool = True, flush_every: int = 50) -> None:
-        self.path = path
-        self.signature = signature
-        self.enabled = enabled
-        self.flush_every = max(1, int(flush_every))
-        self._dirty = 0
-        self.state: Dict[str, object] = {
-            "version": 1,
-            "signature": signature,
-            "daily_done": [],
-            "benchmark_done": [],
-            "daily_failed": {},
-            "benchmark_failed": {},
-            "updated_at_utc": "",
-        }
-        if enabled:
-            self._load_or_init()
-
-    def _load_or_init(self) -> None:
-        if not self.path.exists():
-            return
-        try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        if not isinstance(payload, dict):
-            return
-        if payload.get("signature") != self.signature:
-            return
-        self.state.update(payload)
-
-    def done_set(self, kind: str) -> Set[str]:
-        key = "daily_done" if kind == "daily" else "benchmark_done"
-        items = self.state.get(key, [])
-        if not isinstance(items, list):
-            return set()
-        return {str(x) for x in items if str(x).strip()}
-
-    def mark_done(self, kind: str, code: str) -> None:
-        if not self.enabled:
-            return
-        done_key = "daily_done" if kind == "daily" else "benchmark_done"
-        failed_key = "daily_failed" if kind == "daily" else "benchmark_failed"
-        items = self.done_set(kind)
-        c = str(code).strip()
-        if c and c not in items:
-            items.add(c)
-            self.state[done_key] = sorted(items)
-        failed_map = self.state.get(failed_key, {})
-        if isinstance(failed_map, dict) and c in failed_map:
-            failed_map.pop(c, None)
-            self.state[failed_key] = failed_map
-        self._touch()
-
-    def mark_failed(self, kind: str, code: str, error: str) -> None:
-        if not self.enabled:
-            return
-        key = "daily_failed" if kind == "daily" else "benchmark_failed"
-        failed_map = self.state.get(key, {})
-        if not isinstance(failed_map, dict):
-            failed_map = {}
-        failed_map[str(code).strip()] = str(error)[:300]
-        self.state[key] = failed_map
-        self._touch()
-
-    def _touch(self) -> None:
-        self.state["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
-        self._dirty += 1
-        if self._dirty >= self.flush_every:
-            self.flush(force=True)
-
-    def flush(self, force: bool = False) -> None:
-        if not self.enabled:
-            return
-        if not force and self._dirty <= 0:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_name(f"{self.path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-        tmp_path.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(str(tmp_path), str(self.path))
-        self._dirty = 0
-
-
 def _parse_date(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%d")
 
 
 def _fmt_date(value: datetime) -> str:
     return value.strftime("%Y-%m-%d")
-
-
-def _mysql_cfg() -> Dict[str, object]:
-    cfg = load_configs()
-    mysql_cfg = cfg.get("mysql", {}) if isinstance(cfg, dict) else {}
-    if not isinstance(mysql_cfg, dict):
-        mysql_cfg = {}
-    return {
-        "host": os.getenv("MYSQL_HOST", str(mysql_cfg.get("host", "127.0.0.1"))),
-        "port": int(os.getenv("MYSQL_PORT", str(mysql_cfg.get("port", 3306)))),
-        "user": os.getenv("MYSQL_USER", str(mysql_cfg.get("user", "root"))),
-        "password": os.getenv("MYSQL_PASSWORD", str(mysql_cfg.get("password", ""))),
-        "database": os.getenv("MYSQL_DB", str(mysql_cfg.get("database", "qfrf_daily_bucket"))),
-    }
-
-
-def _engine():
-    c = _mysql_cfg()
-    url = f"mysql+pymysql://{c['user']}:{c['password']}@{c['host']}:{c['port']}/{c['database']}?charset=utf8mb4"
-    return create_engine(url, pool_pre_ping=True, future=True)
-
-
-def _iter_rs(rs) -> pd.DataFrame:
-    rows: List[List[str]] = []
-    while rs.error_code == "0" and rs.next():
-        rows.append(rs.get_row_data())
-    return pd.DataFrame(rows, columns=rs.fields)
 
 
 def _query_history(code: str, fields: Sequence[str], start_date: str, end_date: str, frequency: str, adjustflag: str) -> pd.DataFrame:
@@ -257,7 +150,7 @@ def _query_history(code: str, fields: Sequence[str], start_date: str, end_date: 
     )
     if rs.error_code != "0":
         raise RuntimeError(f"query failed {code}: {rs.error_code} {rs.error_msg}")
-    df = _iter_rs(rs)
+    df = iter_baostock_rs(rs)
     if df.empty:
         return df
 
@@ -269,43 +162,11 @@ def _query_history(code: str, fields: Sequence[str], start_date: str, end_date: 
     return df
 
 
-def _resolve_stock_list(end_date: str, fallback_days: int = 10) -> List[str]:
-    end_dt = _parse_date(end_date)
-    for i in range(fallback_days):
-        probe = _fmt_date(end_dt - timedelta(days=i))
-        rs = bs.query_all_stock(probe)
-        if rs.error_code != "0":
-            continue
-        df = _iter_rs(rs)
-        if df.empty or "code" not in df.columns:
-            continue
-        codes = [c for c in df["code"].astype(str).tolist() if _is_a_share_code(c)]
-        if codes:
-            return sorted(set(codes))
-    return []
-
-
-def _is_a_share_code(code: str) -> bool:
-    c = str(code).strip().lower()
-    return (
-        c.startswith("sh.600")
-        or c.startswith("sh.601")
-        or c.startswith("sh.603")
-        or c.startswith("sh.605")
-        or c.startswith("sh.688")
-        or c.startswith("sz.000")
-        or c.startswith("sz.001")
-        or c.startswith("sz.002")
-        or c.startswith("sz.003")
-        or c.startswith("sz.300")
-    )
-
-
 def _existing_codes(conn, table_name: str, only_a_share: bool = True) -> List[str]:
     rows = conn.execute(text(f"SELECT DISTINCT `code` FROM {table_name} ORDER BY `code`")).fetchall()
     codes = [str(r[0]) for r in rows if r and r[0] is not None]
     if only_a_share:
-        codes = [c for c in codes if _is_a_share_code(c)]
+        codes = [c for c in codes if is_a_share_code(c)]
     return codes
 
 
@@ -576,7 +437,7 @@ def build_processed_data(
     login_rs = _login_with_retry(retries=login_retries, retry_wait=retry_wait)
     if login_rs.error_code != "0":
         raise RuntimeError(f"baostock login failed: {login_rs.error_code} {login_rs.error_msg}")
-    engine = _engine()
+    engine = mysql_engine()
     try:
         with engine.begin() as conn:
             _ensure_tables(conn)
@@ -585,11 +446,11 @@ def build_processed_data(
         with engine.connect() as conn:
             if daily_symbols:
                 daily_codes = sorted(set(str(s).strip() for s in daily_symbols if str(s).strip()))
-                daily_codes = [c for c in daily_codes if _is_a_share_code(c)]
+                daily_codes = [c for c in daily_codes if is_a_share_code(c)]
             elif mode.lower() == "incremental":
                 daily_codes = _existing_codes(conn, "daily_quotes_raw", only_a_share=True)
             else:
-                daily_codes = _resolve_stock_list(end_date)
+                daily_codes = resolve_a_share_stock_list(end_date)
             bs.logout()
 
             if max_symbols > 0:
@@ -644,7 +505,18 @@ def build_processed_data(
 
             total_tasks = len(daily_plan) + len(bench_plan) + skipped_daily + skipped_bench
             done_tasks = skipped_daily + skipped_bench
+            runtime_done = 0
             progress_t0 = time.perf_counter()
+            if done_tasks > 0:
+                _print_progress(
+                    done=done_tasks,
+                    total=total_tasks,
+                    ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
+                    failed=stats.failed_symbols,
+                    elapsed_seconds=time.perf_counter() - progress_t0,
+                    avg_done=runtime_done,
+                    prefix="Resuming",
+                )
             try:
                 conn.commit()
             except Exception:
@@ -696,12 +568,14 @@ def build_processed_data(
                         checkpoint.mark_failed("daily", code, str(exc))
                     finally:
                         done_tasks += 1
+                        runtime_done += 1
                         _print_progress(
                             done=done_tasks,
                             total=total_tasks,
                             ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
                             failed=stats.failed_symbols,
                             elapsed_seconds=time.perf_counter() - progress_t0,
+                            avg_done=runtime_done,
                             prefix="Loading",
                         )
                         if done_tasks % 100 == 0:
@@ -761,12 +635,14 @@ def build_processed_data(
                         checkpoint.mark_failed("benchmark", code, str(exc))
                     finally:
                         done_tasks += 1
+                        runtime_done += 1
                         _print_progress(
                             done=done_tasks,
                             total=total_tasks,
                             ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
                             failed=stats.failed_symbols,
                             elapsed_seconds=time.perf_counter() - progress_t0,
+                            avg_done=runtime_done,
                             prefix="Loading",
                         )
             finally:
