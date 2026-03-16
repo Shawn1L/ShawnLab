@@ -2,6 +2,7 @@
 
 import hashlib
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, List, Optional, Sequence
@@ -326,6 +327,22 @@ def _query_dividend(code: str, year: int, year_type: str, retries: int = 2, retr
     return pd.DataFrame()
 
 
+def _query_dividend_worker(
+    code: str, year: int, year_type: str, retries: int, retry_wait: float
+) -> pd.DataFrame:
+    """Isolated process worker: login/query/logout per symbol-year task."""
+    lg = bs.login()
+    if lg.error_code != "0":
+        raise RuntimeError(f"baostock login failed: {lg.error_code} {lg.error_msg}")
+    try:
+        return _query_dividend(code=code, year=year, year_type=year_type, retries=retries, retry_wait=retry_wait)
+    finally:
+        try:
+            bs.logout()
+        except Exception:
+            pass
+
+
 def build_dividend_events_raw(
     mode: str = "incremental",
     start_year: Optional[int] = None,
@@ -335,6 +352,7 @@ def build_dividend_events_raw(
     symbols: Optional[Sequence[str]] = None,
     max_symbols: int = 0,
     lookback_years: int = 3,
+    workers: int = 1,
     query_retries: int = 2,
     retry_wait: float = 1.5,
     resume: bool = True,
@@ -368,10 +386,6 @@ def build_dividend_events_raw(
         start_year=start_year,
         end_year=end_year,
     )
-
-    lg = bs.login()
-    if lg.error_code != "0":
-        raise RuntimeError(f"baostock login failed: {lg.error_code} {lg.error_msg}")
 
     engine = mysql_engine()
     columns = [
@@ -462,65 +476,146 @@ def build_dividend_events_raw(
         done_tasks_count = 0
         progress_t0 = time.perf_counter()
 
-        for code, y in task_plan:
+        if int(workers) > 1:
+            with ProcessPoolExecutor(max_workers=int(workers)) as ex:
+                fut_map = {
+                    ex.submit(_query_dividend_worker, code, y, year_type, query_retries, retry_wait): (code, y)
+                    for code, y in task_plan
+                }
+                for fut in as_completed(fut_map):
+                    code, y = fut_map[fut]
+                    try:
+                        raw_df = fut.result()
+                        norm_df = normalize_baostock_dividend_df(raw_df, code=code, year=y, year_type=year_type)
+
+                        # Commit every symbol-year task so records are visible during a long run.
+                        with engine.begin() as write_conn:
+                            write_conn.execute(
+                                text(
+                                    f"DELETE FROM {table_name} WHERE `code`=:code AND `year`=:year AND `year_type`=:year_type"
+                                ),
+                                {"code": code, "year": y, "year_type": year_type},
+                            )
+                            written = _upsert_dataframe(write_conn, table_name=table_name, df=norm_df, columns=columns)
+                            _mark_task_status(
+                                conn=write_conn,
+                                checkpoint_table=checkpoint_table,
+                                code=code,
+                                year=y,
+                                year_type=year_type,
+                                status="done",
+                                last_error=None,
+                            )
+                        stats.rows_written += written
+                        stats.symbol_year_updated += 1
+                    except Exception as exc:
+                        stats.failed_tasks += 1
+                        logger.error("dividend fetch failed code=%s year=%s: %s", code, y, exc)
+                        with engine.begin() as write_conn:
+                            _mark_task_status(
+                                conn=write_conn,
+                                checkpoint_table=checkpoint_table,
+                                code=code,
+                                year=y,
+                                year_type=year_type,
+                                status="failed",
+                                last_error=str(exc),
+                            )
+                    finally:
+                        done_tasks_count += 1
+                        _print_progress(
+                            done=done_tasks_count,
+                            total=stats.symbol_year_tasks,
+                            ok=stats.symbol_year_updated,
+                            failed=stats.failed_tasks,
+                            elapsed_seconds=time.perf_counter() - progress_t0,
+                            prefix="Loading",
+                        )
+
+                        if done_tasks_count % 500 == 0:
+                            logger.info(
+                                "dividend progress: tasks=%s/%s updated=%s failed=%s skipped=%s rows=%s",
+                                done_tasks_count,
+                                stats.symbol_year_tasks,
+                                stats.symbol_year_updated,
+                                stats.failed_tasks,
+                                stats.symbol_year_skipped,
+                                stats.rows_written,
+                            )
+        else:
+            lg = bs.login()
+            if lg.error_code != "0":
+                raise RuntimeError(f"baostock login failed: {lg.error_code} {lg.error_msg}")
             try:
-                raw_df = _query_dividend(code=code, year=y, year_type=year_type, retries=query_retries, retry_wait=retry_wait)
-                norm_df = normalize_baostock_dividend_df(raw_df, code=code, year=y, year_type=year_type)
+                for code, y in task_plan:
+                    try:
+                        raw_df = _query_dividend(
+                            code=code,
+                            year=y,
+                            year_type=year_type,
+                            retries=query_retries,
+                            retry_wait=retry_wait,
+                        )
+                        norm_df = normalize_baostock_dividend_df(raw_df, code=code, year=y, year_type=year_type)
 
-                # Commit every symbol-year task so records are visible during a long run.
-                with engine.begin() as write_conn:
-                    write_conn.execute(
-                        text(
-                            f"DELETE FROM {table_name} WHERE `code`=:code AND `year`=:year AND `year_type`=:year_type"
-                        ),
-                        {"code": code, "year": y, "year_type": year_type},
-                    )
-                    written = _upsert_dataframe(write_conn, table_name=table_name, df=norm_df, columns=columns)
-                    _mark_task_status(
-                        conn=write_conn,
-                        checkpoint_table=checkpoint_table,
-                        code=code,
-                        year=y,
-                        year_type=year_type,
-                        status="done",
-                        last_error=None,
-                    )
-                stats.rows_written += written
-                stats.symbol_year_updated += 1
-            except Exception as exc:
-                stats.failed_tasks += 1
-                logger.error("dividend fetch failed code=%s year=%s: %s", code, y, exc)
-                with engine.begin() as write_conn:
-                    _mark_task_status(
-                        conn=write_conn,
-                        checkpoint_table=checkpoint_table,
-                        code=code,
-                        year=y,
-                        year_type=year_type,
-                        status="failed",
-                        last_error=str(exc),
-                    )
+                        with engine.begin() as write_conn:
+                            write_conn.execute(
+                                text(
+                                    f"DELETE FROM {table_name} WHERE `code`=:code AND `year`=:year AND `year_type`=:year_type"
+                                ),
+                                {"code": code, "year": y, "year_type": year_type},
+                            )
+                            written = _upsert_dataframe(write_conn, table_name=table_name, df=norm_df, columns=columns)
+                            _mark_task_status(
+                                conn=write_conn,
+                                checkpoint_table=checkpoint_table,
+                                code=code,
+                                year=y,
+                                year_type=year_type,
+                                status="done",
+                                last_error=None,
+                            )
+                        stats.rows_written += written
+                        stats.symbol_year_updated += 1
+                    except Exception as exc:
+                        stats.failed_tasks += 1
+                        logger.error("dividend fetch failed code=%s year=%s: %s", code, y, exc)
+                        with engine.begin() as write_conn:
+                            _mark_task_status(
+                                conn=write_conn,
+                                checkpoint_table=checkpoint_table,
+                                code=code,
+                                year=y,
+                                year_type=year_type,
+                                status="failed",
+                                last_error=str(exc),
+                            )
+                    finally:
+                        done_tasks_count += 1
+                        _print_progress(
+                            done=done_tasks_count,
+                            total=stats.symbol_year_tasks,
+                            ok=stats.symbol_year_updated,
+                            failed=stats.failed_tasks,
+                            elapsed_seconds=time.perf_counter() - progress_t0,
+                            prefix="Loading",
+                        )
+
+                        if done_tasks_count % 500 == 0:
+                            logger.info(
+                                "dividend progress: tasks=%s/%s updated=%s failed=%s skipped=%s rows=%s",
+                                done_tasks_count,
+                                stats.symbol_year_tasks,
+                                stats.symbol_year_updated,
+                                stats.failed_tasks,
+                                stats.symbol_year_skipped,
+                                stats.rows_written,
+                            )
             finally:
-                done_tasks_count += 1
-                _print_progress(
-                    done=done_tasks_count,
-                    total=stats.symbol_year_tasks,
-                    ok=stats.symbol_year_updated,
-                    failed=stats.failed_tasks,
-                    elapsed_seconds=time.perf_counter() - progress_t0,
-                    prefix="Loading",
-                )
-
-                if done_tasks_count % 500 == 0:
-                    logger.info(
-                        "dividend progress: tasks=%s/%s updated=%s failed=%s skipped=%s rows=%s",
-                        done_tasks_count,
-                        stats.symbol_year_tasks,
-                        stats.symbol_year_updated,
-                        stats.failed_tasks,
-                        stats.symbol_year_skipped,
-                        stats.rows_written,
-                    )
+                try:
+                    bs.logout()
+                except Exception:
+                    pass
     finally:
         try:
             bs.logout()
@@ -543,6 +638,7 @@ def parse_args(argv: Optional[Sequence[str]] = None):
     parser.add_argument("--symbols", default=None, help="Comma-separated")
     parser.add_argument("--max_symbols", type=int, default=0)
     parser.add_argument("--lookback_years", type=int, default=3)
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent process workers for symbol-year fetch")
     parser.add_argument("--query_retries", type=int, default=2)
     parser.add_argument("--retry_wait", type=float, default=1.5)
     parser.add_argument("--resume", action="store_true", default=True, help="Resume from checkpoint table")
@@ -564,6 +660,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         symbols=symbols,
         max_symbols=args.max_symbols,
         lookback_years=args.lookback_years,
+        workers=args.workers,
         query_retries=args.query_retries,
         retry_wait=args.retry_wait,
         resume=False if args.no_resume else bool(args.resume),

@@ -34,9 +34,6 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if args.workers and args.workers > 1:
-        print("workers>1 is disabled for Baostock stability; fallback to serial mode (workers=1).")
-        args.workers = 1
     daily_symbols = [s.strip() for s in args.daily_symbols.split(",") if s.strip()] if args.daily_symbols else None
     benchmark_symbols = [s.strip() for s in args.benchmark_symbols.split(",") if s.strip()]
 

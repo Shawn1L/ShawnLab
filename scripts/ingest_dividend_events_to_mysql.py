@@ -21,6 +21,7 @@ def parse_args():
     parser.add_argument("--symbols", default=None, help="Comma-separated symbols")
     parser.add_argument("--max_symbols", type=int, default=0)
     parser.add_argument("--lookback_years", type=int, default=3)
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent process workers for symbol-year fetch")
     parser.add_argument("--query_retries", type=int, default=2)
     parser.add_argument("--retry_wait", type=float, default=1.5)
     parser.add_argument("--resume", action="store_true", default=True)
@@ -42,6 +43,7 @@ def main():
         symbols=symbols,
         max_symbols=args.max_symbols,
         lookback_years=args.lookback_years,
+        workers=args.workers,
         query_retries=args.query_retries,
         retry_wait=args.retry_wait,
         resume=False if args.no_resume else bool(args.resume),

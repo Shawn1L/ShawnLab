@@ -3,6 +3,7 @@
 import hashlib
 import json
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -366,6 +367,39 @@ def _query_with_retry(
     return pd.DataFrame()
 
 
+def _query_history_worker(
+    code: str,
+    fields: Sequence[str],
+    start_date: str,
+    end_date: str,
+    frequency: str,
+    adjustflag: str,
+    query_retries: int,
+    retry_wait: float,
+    login_retries: int,
+) -> pd.DataFrame:
+    """Isolated process worker: login/query/logout per task for safer parallel fetch."""
+    login_rs = _login_with_retry(retries=login_retries, retry_wait=retry_wait)
+    if login_rs.error_code != "0":
+        raise RuntimeError(f"baostock login failed: {login_rs.error_code} {login_rs.error_msg}")
+    try:
+        return _query_with_retry(
+            code=code,
+            fields=fields,
+            start_date=start_date,
+            end_date=end_date,
+            frequency=frequency,
+            adjustflag=adjustflag,
+            query_retries=query_retries,
+            retry_wait=retry_wait,
+        )
+    finally:
+        try:
+            bs.logout()
+        except Exception:
+            pass
+
+
 def build_processed_data(
     mode: str = "incremental",
     start: Optional[str] = None,
@@ -522,131 +556,255 @@ def build_processed_data(
             except Exception:
                 pass
 
-            login_rs = _login_with_retry(retries=login_retries, retry_wait=retry_wait)
-            if login_rs.error_code != "0":
-                raise RuntimeError(f"baostock login failed: {login_rs.error_code} {login_rs.error_msg}")
-            try:
-                for code, sdate in daily_plan:
-                    try:
-                        t_query = time.perf_counter()
-                        df = _query_with_retry(
-                            code=code,
-                            fields=DAILY_FIELDS,
-                            start_date=sdate,
-                            end_date=end_date,
-                            frequency=frequency,
-                            adjustflag=adjustflag,
-                            query_retries=query_retries,
-                            retry_wait=retry_wait,
-                        )
-                        daily_query_seconds += time.perf_counter() - t_query
-                        if df.empty:
-                            checkpoint.mark_done("daily", code)
-                            continue
-                        t_norm = time.perf_counter()
-                        df = _normalize_df(df, DAILY_FIELDS)
-                        daily_normalize_seconds += time.perf_counter() - t_norm
-                        if df.empty:
-                            checkpoint.mark_done("daily", code)
-                            continue
-                        t_upsert = time.perf_counter()
-                        if mode.lower() == "incremental":
-                            written = _insert_ignore_dataframe(conn, "daily_quotes_raw", df, DAILY_FIELDS)
-                        else:
-                            written = _upsert_dataframe(conn, "daily_quotes_raw", df, DAILY_FIELDS)
+            if int(workers) > 1:
+                daily_t0 = time.perf_counter()
+                with ProcessPoolExecutor(max_workers=int(workers)) as ex:
+                    fut_map = {
+                        ex.submit(
+                            _query_history_worker,
+                            code,
+                            DAILY_FIELDS,
+                            sdate,
+                            end_date,
+                            frequency,
+                            adjustflag,
+                            query_retries,
+                            retry_wait,
+                            login_retries,
+                        ): code
+                        for code, sdate in daily_plan
+                    }
+                    for fut in as_completed(fut_map):
+                        code = fut_map[fut]
                         try:
-                            conn.commit()
-                        except Exception:
-                            pass
-                        daily_upsert_seconds += time.perf_counter() - t_upsert
-                        stats.daily_symbols_updated += 1
-                        stats.daily_rows_fetched += written
-                        checkpoint.mark_done("daily", code)
-                    except Exception as exc:
-                        stats.failed_symbols += 1
-                        logger.error("daily fetch failed for %s: %s", code, exc)
-                        checkpoint.mark_failed("daily", code, str(exc))
-                    finally:
-                        done_tasks += 1
-                        runtime_done += 1
-                        _print_progress(
-                            done=done_tasks,
-                            total=total_tasks,
-                            ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
-                            failed=stats.failed_symbols,
-                            elapsed_seconds=time.perf_counter() - progress_t0,
-                            avg_done=runtime_done,
-                            prefix="Loading",
-                        )
-                        if done_tasks % 100 == 0:
-                            logger.info(
-                                "timing daily@%s: query=%.1fs normalize=%.1fs upsert=%.1fs",
-                                done_tasks,
-                                daily_query_seconds,
-                                daily_normalize_seconds,
-                                daily_upsert_seconds,
+                            df = fut.result()
+                            if df.empty:
+                                checkpoint.mark_done("daily", code)
+                                continue
+                            t_norm = time.perf_counter()
+                            df = _normalize_df(df, DAILY_FIELDS)
+                            daily_normalize_seconds += time.perf_counter() - t_norm
+                            if df.empty:
+                                checkpoint.mark_done("daily", code)
+                                continue
+                            t_upsert = time.perf_counter()
+                            if mode.lower() == "incremental":
+                                written = _insert_ignore_dataframe(conn, "daily_quotes_raw", df, DAILY_FIELDS)
+                            else:
+                                written = _upsert_dataframe(conn, "daily_quotes_raw", df, DAILY_FIELDS)
+                            try:
+                                conn.commit()
+                            except Exception:
+                                pass
+                            daily_upsert_seconds += time.perf_counter() - t_upsert
+                            stats.daily_symbols_updated += 1
+                            stats.daily_rows_fetched += written
+                            checkpoint.mark_done("daily", code)
+                        except Exception as exc:
+                            stats.failed_symbols += 1
+                            logger.error("daily fetch failed for %s: %s", code, exc)
+                            checkpoint.mark_failed("daily", code, str(exc))
+                        finally:
+                            done_tasks += 1
+                            runtime_done += 1
+                            _print_progress(
+                                done=done_tasks,
+                                total=total_tasks,
+                                ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
+                                failed=stats.failed_symbols,
+                                elapsed_seconds=time.perf_counter() - progress_t0,
+                                avg_done=runtime_done,
+                                prefix="Loading",
                             )
-            finally:
-                bs.logout()
-
-            login_rs = _login_with_retry(retries=login_retries, retry_wait=retry_wait)
-            if login_rs.error_code != "0":
-                raise RuntimeError(f"baostock login failed: {login_rs.error_code} {login_rs.error_msg}")
-            try:
-                for code, sdate in bench_plan:
-                    try:
-                        t_query = time.perf_counter()
-                        df = _query_with_retry(
-                            code=code,
-                            fields=BENCH_FIELDS,
-                            start_date=sdate,
-                            end_date=end_date,
-                            frequency=frequency,
-                            adjustflag=adjustflag,
-                            query_retries=query_retries,
-                            retry_wait=retry_wait,
-                        )
-                        bench_query_seconds += time.perf_counter() - t_query
-                        if df.empty:
-                            checkpoint.mark_done("benchmark", code)
-                            continue
-                        t_norm = time.perf_counter()
-                        df = _normalize_df(df, BENCH_FIELDS)
-                        bench_normalize_seconds += time.perf_counter() - t_norm
-                        if df.empty:
-                            checkpoint.mark_done("benchmark", code)
-                            continue
-                        t_upsert = time.perf_counter()
-                        if mode.lower() == "incremental":
-                            written = _insert_ignore_dataframe(conn, "benchmarks_raw", df, BENCH_FIELDS)
-                        else:
-                            written = _upsert_dataframe(conn, "benchmarks_raw", df, BENCH_FIELDS)
+                daily_query_seconds += time.perf_counter() - daily_t0
+            else:
+                login_rs = _login_with_retry(retries=login_retries, retry_wait=retry_wait)
+                if login_rs.error_code != "0":
+                    raise RuntimeError(f"baostock login failed: {login_rs.error_code} {login_rs.error_msg}")
+                try:
+                    for code, sdate in daily_plan:
                         try:
-                            conn.commit()
-                        except Exception:
-                            pass
-                        bench_upsert_seconds += time.perf_counter() - t_upsert
-                        stats.benchmark_symbols_updated += 1
-                        stats.benchmark_rows_fetched += written
-                        checkpoint.mark_done("benchmark", code)
-                    except Exception as exc:
-                        stats.failed_symbols += 1
-                        logger.error("benchmark fetch failed for %s: %s", code, exc)
-                        checkpoint.mark_failed("benchmark", code, str(exc))
-                    finally:
-                        done_tasks += 1
-                        runtime_done += 1
-                        _print_progress(
-                            done=done_tasks,
-                            total=total_tasks,
-                            ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
-                            failed=stats.failed_symbols,
-                            elapsed_seconds=time.perf_counter() - progress_t0,
-                            avg_done=runtime_done,
-                            prefix="Loading",
-                        )
-            finally:
-                bs.logout()
+                            t_query = time.perf_counter()
+                            df = _query_with_retry(
+                                code=code,
+                                fields=DAILY_FIELDS,
+                                start_date=sdate,
+                                end_date=end_date,
+                                frequency=frequency,
+                                adjustflag=adjustflag,
+                                query_retries=query_retries,
+                                retry_wait=retry_wait,
+                            )
+                            daily_query_seconds += time.perf_counter() - t_query
+                            if df.empty:
+                                checkpoint.mark_done("daily", code)
+                                continue
+                            t_norm = time.perf_counter()
+                            df = _normalize_df(df, DAILY_FIELDS)
+                            daily_normalize_seconds += time.perf_counter() - t_norm
+                            if df.empty:
+                                checkpoint.mark_done("daily", code)
+                                continue
+                            t_upsert = time.perf_counter()
+                            if mode.lower() == "incremental":
+                                written = _insert_ignore_dataframe(conn, "daily_quotes_raw", df, DAILY_FIELDS)
+                            else:
+                                written = _upsert_dataframe(conn, "daily_quotes_raw", df, DAILY_FIELDS)
+                            try:
+                                conn.commit()
+                            except Exception:
+                                pass
+                            daily_upsert_seconds += time.perf_counter() - t_upsert
+                            stats.daily_symbols_updated += 1
+                            stats.daily_rows_fetched += written
+                            checkpoint.mark_done("daily", code)
+                        except Exception as exc:
+                            stats.failed_symbols += 1
+                            logger.error("daily fetch failed for %s: %s", code, exc)
+                            checkpoint.mark_failed("daily", code, str(exc))
+                        finally:
+                            done_tasks += 1
+                            runtime_done += 1
+                            _print_progress(
+                                done=done_tasks,
+                                total=total_tasks,
+                                ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
+                                failed=stats.failed_symbols,
+                                elapsed_seconds=time.perf_counter() - progress_t0,
+                                avg_done=runtime_done,
+                                prefix="Loading",
+                            )
+                            if done_tasks % 100 == 0:
+                                logger.info(
+                                    "timing daily@%s: query=%.1fs normalize=%.1fs upsert=%.1fs",
+                                    done_tasks,
+                                    daily_query_seconds,
+                                    daily_normalize_seconds,
+                                    daily_upsert_seconds,
+                                )
+                finally:
+                    bs.logout()
+
+            if int(workers) > 1:
+                bench_t0 = time.perf_counter()
+                with ProcessPoolExecutor(max_workers=int(workers)) as ex:
+                    fut_map = {
+                        ex.submit(
+                            _query_history_worker,
+                            code,
+                            BENCH_FIELDS,
+                            sdate,
+                            end_date,
+                            frequency,
+                            adjustflag,
+                            query_retries,
+                            retry_wait,
+                            login_retries,
+                        ): code
+                        for code, sdate in bench_plan
+                    }
+                    for fut in as_completed(fut_map):
+                        code = fut_map[fut]
+                        try:
+                            df = fut.result()
+                            if df.empty:
+                                checkpoint.mark_done("benchmark", code)
+                                continue
+                            t_norm = time.perf_counter()
+                            df = _normalize_df(df, BENCH_FIELDS)
+                            bench_normalize_seconds += time.perf_counter() - t_norm
+                            if df.empty:
+                                checkpoint.mark_done("benchmark", code)
+                                continue
+                            t_upsert = time.perf_counter()
+                            if mode.lower() == "incremental":
+                                written = _insert_ignore_dataframe(conn, "benchmarks_raw", df, BENCH_FIELDS)
+                            else:
+                                written = _upsert_dataframe(conn, "benchmarks_raw", df, BENCH_FIELDS)
+                            try:
+                                conn.commit()
+                            except Exception:
+                                pass
+                            bench_upsert_seconds += time.perf_counter() - t_upsert
+                            stats.benchmark_symbols_updated += 1
+                            stats.benchmark_rows_fetched += written
+                            checkpoint.mark_done("benchmark", code)
+                        except Exception as exc:
+                            stats.failed_symbols += 1
+                            logger.error("benchmark fetch failed for %s: %s", code, exc)
+                            checkpoint.mark_failed("benchmark", code, str(exc))
+                        finally:
+                            done_tasks += 1
+                            runtime_done += 1
+                            _print_progress(
+                                done=done_tasks,
+                                total=total_tasks,
+                                ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
+                                failed=stats.failed_symbols,
+                                elapsed_seconds=time.perf_counter() - progress_t0,
+                                avg_done=runtime_done,
+                                prefix="Loading",
+                            )
+                bench_query_seconds += time.perf_counter() - bench_t0
+            else:
+                login_rs = _login_with_retry(retries=login_retries, retry_wait=retry_wait)
+                if login_rs.error_code != "0":
+                    raise RuntimeError(f"baostock login failed: {login_rs.error_code} {login_rs.error_msg}")
+                try:
+                    for code, sdate in bench_plan:
+                        try:
+                            t_query = time.perf_counter()
+                            df = _query_with_retry(
+                                code=code,
+                                fields=BENCH_FIELDS,
+                                start_date=sdate,
+                                end_date=end_date,
+                                frequency=frequency,
+                                adjustflag=adjustflag,
+                                query_retries=query_retries,
+                                retry_wait=retry_wait,
+                            )
+                            bench_query_seconds += time.perf_counter() - t_query
+                            if df.empty:
+                                checkpoint.mark_done("benchmark", code)
+                                continue
+                            t_norm = time.perf_counter()
+                            df = _normalize_df(df, BENCH_FIELDS)
+                            bench_normalize_seconds += time.perf_counter() - t_norm
+                            if df.empty:
+                                checkpoint.mark_done("benchmark", code)
+                                continue
+                            t_upsert = time.perf_counter()
+                            if mode.lower() == "incremental":
+                                written = _insert_ignore_dataframe(conn, "benchmarks_raw", df, BENCH_FIELDS)
+                            else:
+                                written = _upsert_dataframe(conn, "benchmarks_raw", df, BENCH_FIELDS)
+                            try:
+                                conn.commit()
+                            except Exception:
+                                pass
+                            bench_upsert_seconds += time.perf_counter() - t_upsert
+                            stats.benchmark_symbols_updated += 1
+                            stats.benchmark_rows_fetched += written
+                            checkpoint.mark_done("benchmark", code)
+                        except Exception as exc:
+                            stats.failed_symbols += 1
+                            logger.error("benchmark fetch failed for %s: %s", code, exc)
+                            checkpoint.mark_failed("benchmark", code, str(exc))
+                        finally:
+                            done_tasks += 1
+                            runtime_done += 1
+                            _print_progress(
+                                done=done_tasks,
+                                total=total_tasks,
+                                ok=stats.daily_symbols_updated + stats.benchmark_symbols_updated + skipped_daily + skipped_bench,
+                                failed=stats.failed_symbols,
+                                elapsed_seconds=time.perf_counter() - progress_t0,
+                                avg_done=runtime_done,
+                                prefix="Loading",
+                            )
+                finally:
+                    bs.logout()
     finally:
         try:
             checkpoint.flush(force=True)
