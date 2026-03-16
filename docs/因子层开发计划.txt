@@ -1,0 +1,637 @@
+可以，下面给你一份**给 Codex 直接看的因子层构建 Plan**。我会按“目标、范围、目录、阶段任务、验收标准、实现约束”的方式写，尽量让它能直接进入执行。
+
+另外说明一下：你之前上传过的部分文件现在已经失效了，所以这份 plan 我是基于我们前面已经确认的项目现状来写的，而不是重新读取 README。你要是想让我再针对你当前仓库结构做一次更贴身的版本，把 README 或项目树重新上传即可。
+
+---
+
+# 因子层构建 Plan（给 Codex）
+
+## 1. 目标
+
+在现有数据层基础上，构建一个**最小可用的因子层（Factor Layer MVP）**，要求：
+
+1. 复用现有日线数据、复权因子、calendar、universe。
+2. 提供统一的因子输入 panel。
+3. 先支持一批经典日线量价因子。
+4. 因子结果按 `date=YYYY-MM-DD` 分区落盘为 parquet。
+5. 为后续标签层、IC 分析、回测层预留稳定接口。
+
+---
+
+## 2. 已知前提
+
+项目当前已经具备这些基础能力：
+
+* 日线行情已完成采集、入库、清洗与导出。
+* 每日复权因子 `adj_factor` 已可用。
+* 已有 trading calendar。
+* 已有按日期分区的 universe。
+* 已有统一的数据读取 API（如 `load_daily / get_calendar / get_universe` 一类）。
+
+因子层应**建立在 processed daily + adj_factor 之上**，而不是直接对最原始入库表做因子计算。
+
+---
+
+## 3. 本阶段范围
+
+本阶段只做 **MVP 因子层**，不做以下复杂能力：
+
+* 不做行业中性化
+* 不做市值中性化
+* 不做 Alpha101 / Alpha191 大批量公式
+* 不做因子库数据库化
+* 不做复杂因子研究平台 UI
+* 不做财务因子、基本面因子
+* 不做分钟级或高频因子
+
+本阶段只做：
+
+1. 因子输入 panel 构建
+2. 因子基类与注册机制
+3. 5~10 个经典日线因子
+4. 单日/区间批量构建脚本
+5. 因子结果校验
+6. 为后续标签层留接口
+
+---
+
+## 4. 因子层数据标准
+
+### 4.1 因子输入 panel 最小字段
+
+统一约定因子层输入表字段如下：
+
+```text
+trade_date
+ts_code
+
+open
+high
+low
+close
+preclose
+
+volume
+amount
+
+adj_factor
+```
+
+在 panel 构建阶段动态生成：
+
+```text
+adj_open
+adj_high
+adj_low
+adj_close
+```
+
+计算规则：
+
+```text
+adj_open  = open  * adj_factor
+adj_high  = high  * adj_factor
+adj_low   = low   * adj_factor
+adj_close = close * adj_factor
+```
+
+### 4.2 原则
+
+* 价格相关因子必须使用复权价
+* 成交量 / 成交额类因子不复权
+* 所有 rolling / shift 都必须在 `groupby(ts_code)` 后进行
+* 因子值只能使用 `t` 日及以前数据，禁止未来函数
+
+---
+
+## 5. 目录结构
+
+建议新增如下目录：
+
+```text
+src/qfrf/factors/
+├── __init__.py
+├── base.py
+├── panel.py
+├── registry.py
+├── momentum.py
+├── volatility.py
+├── liquidity.py
+├── runner.py
+└── validators.py
+
+scripts/
+└── build_factors.py
+```
+
+输出目录：
+
+```text
+data/factors/
+└── date=YYYY-MM-DD/
+    └── part-00000.parquet
+```
+
+如需 metadata，可追加：
+
+```text
+data/factors/_meta/
+    factor_catalog.json
+```
+
+---
+
+## 6. 分阶段实施计划
+
+---
+
+## Phase 1：补齐因子输入能力
+
+### 目标
+
+形成统一的 `load_factor_panel()` 接口，作为所有因子的唯一输入。
+
+### 任务 1：新增 `load_adj_factor()`
+
+位置建议：
+
+```text
+src/qfrf/data/api.py
+```
+
+新增函数：
+
+```python
+load_adj_factor(
+    symbols: list[str] | None,
+    start: str,
+    end: str,
+) -> pd.DataFrame
+```
+
+返回字段统一为：
+
+```text
+trade_date
+ts_code
+adj_factor
+```
+
+### 任务 2：实现 `load_factor_panel()`
+
+位置：
+
+```text
+src/qfrf/factors/panel.py
+```
+
+函数签名建议：
+
+```python
+load_factor_panel(
+    symbols: list[str],
+    start: str,
+    end: str,
+    fields: list[str] | None = None,
+) -> pd.DataFrame
+```
+
+内部逻辑：
+
+1. 读取 daily 数据
+2. 读取 adj_factor
+3. 按 `trade_date + ts_code` 合并
+4. 排序 `["ts_code", "trade_date"]`
+5. 检查缺失
+6. 生成 `adj_open/adj_high/adj_low/adj_close`
+
+### 产出
+
+得到统一 panel，供全部因子计算使用。
+
+### 验收标准
+
+* 任意股票任意日期可正确取到 `adj_close`
+* 无重复键 `(trade_date, ts_code)`
+* 合并后缺失率可统计
+* 排序稳定正确
+
+---
+
+## Phase 2：搭建因子框架骨架
+
+### 目标
+
+建立统一的因子抽象、注册与调度能力。
+
+### 任务 3：实现 `BaseFactor`
+
+位置：
+
+```text
+src/qfrf/factors/base.py
+```
+
+建议结构：
+
+```python
+class BaseFactor:
+    name: str = ""
+    dependencies: list[str] = []
+    lookback: int = 0
+
+    def compute(self, df: pd.DataFrame) -> pd.Series:
+        raise NotImplementedError
+```
+
+### 任务 4：实现因子注册表
+
+位置：
+
+```text
+src/qfrf/factors/registry.py
+```
+
+支持：
+
+* 注册因子类
+* 按名称获取因子
+* 获取多个因子的最大 lookback
+* 列出可用因子名
+
+### 产出
+
+因子不再以散乱脚本存在，而是以统一对象形式管理。
+
+### 验收标准
+
+* 可通过因子名实例化因子
+* 可批量选择因子列表
+* 可自动计算最大回看窗口
+
+---
+
+## Phase 3：实现第一批经典因子
+
+### 目标
+
+先做一组最经典、最稳定、最依赖现有日线数据的因子。
+
+### 第一批因子清单
+
+#### 动量类
+
+1. `ret_5`
+2. `ret_20`
+3. `ret_60`
+
+定义：
+
+```text
+ret_n = adj_close / adj_close.shift(n) - 1
+```
+
+#### 波动率类
+
+4. `volatility_20`
+
+定义：
+
+```text
+log_ret = log(adj_close / adj_close.shift(1))
+volatility_20 = rolling_std(log_ret, 20)
+```
+
+#### 量价/流动性类
+
+5. `volume_ratio_5_20`
+
+定义：
+
+```text
+mean(volume, 5) / mean(volume, 20)
+```
+
+可选扩展到 8~10 个：
+
+6. `ret_120`
+7. `volatility_60`
+8. `amt_mean_20`
+9. `price_volume_corr_20`
+10. `amihud_20`
+
+### 文件组织建议
+
+* `momentum.py`：`ret_5 / ret_20 / ret_60 / ret_120`
+* `volatility.py`：`volatility_20 / volatility_60`
+* `liquidity.py`：`volume_ratio_5_20 / amt_mean_20 / amihud_20`
+
+### 验收标准
+
+* 每个因子均继承 `BaseFactor`
+* 每个因子有清晰的 `name / dependencies / lookback`
+* 任意因子可单独测试
+* 计算逻辑严格按股票分组
+
+---
+
+## Phase 4：实现单日/区间批量构建器
+
+### 目标
+
+按交易日生成因子截面文件，与现有 universe 分区风格保持一致。
+
+### 任务 5：实现 runner
+
+位置：
+
+```text
+src/qfrf/factors/runner.py
+```
+
+核心接口建议：
+
+```python
+build_factors_for_date(
+    trade_date: str,
+    factor_names: list[str],
+    out_dir: str,
+) -> pd.DataFrame
+```
+
+内部流程：
+
+1. 获取当日 universe
+2. 根据选中因子自动计算 `max_lookback`
+3. 用 trading calendar 回溯足够历史窗口
+4. 调用 `load_factor_panel()`
+5. 计算全部选中因子
+6. 仅保留 `trade_date == 当日` 的截面
+7. 输出 parquet
+
+### 任务 6：实现 CLI 脚本
+
+位置：
+
+```text
+scripts/build_factors.py
+```
+
+参数建议：
+
+```bash
+python scripts/build_factors.py \
+  --start 2018-01-01 \
+  --end 2018-12-31 \
+  --factors ret_5,ret_20,ret_60,volatility_20,volume_ratio_5_20 \
+  --out-dir data/factors
+```
+
+支持：
+
+* 单日构建
+* 区间构建
+* 指定因子名
+* 覆盖 / 跳过已有分区
+
+### 输出格式
+
+每个分区文件至少包含：
+
+```text
+trade_date
+ts_code
+ret_5
+ret_20
+ret_60
+volatility_20
+volume_ratio_5_20
+```
+
+### 验收标准
+
+* 可按单日构建成功
+* 可按日期区间循环构建成功
+* 输出目录结构稳定
+* 输出文件可直接被下游读取
+
+---
+
+## Phase 5：因子结果校验
+
+### 目标
+
+保证因子值可用，避免悄悄引入计算错误。
+
+### 任务 7：实现 validators
+
+位置：
+
+```text
+src/qfrf/factors/validators.py
+```
+
+至少支持以下检查：
+
+1. 空值比例
+2. `inf / -inf` 检查
+3. 每日股票数检查
+4. 基本分布统计（均值、中位数、分位数）
+5. 抽样股票手工回算辅助
+
+### 必做检查
+
+#### 检查 1：空值是否符合预期
+
+例如：
+
+* `ret_20` 在每只股票前 20 个样本为空，属于正常
+* 超过预期空值比例则告警
+
+#### 检查 2：是否存在异常爆值
+
+例如：
+
+* `volume_ratio_5_20` 分母为 0 导致 inf
+* `amihud_20` 因 amount 为 0 导致异常
+
+#### 检查 3：单只股票手工验证
+
+随机抽一只股票、一段日期，人工核验：
+
+* `ret_20`
+* `volatility_20`
+* `volume_ratio_5_20`
+
+### 验收标准
+
+* 每次构建后可输出简要校验报告
+* 能快速识别明显异常
+* 人工抽查结果与程序一致
+
+---
+
+## Phase 6：为标签层预留接口
+
+### 目标
+
+因子层完成后，能自然接入标签层做 IC / 回测。
+
+### 任务 8：约定下游接口
+
+因子层输出字段规范：
+
+```text
+trade_date
+ts_code
+<factor columns...>
+```
+
+保证后续标签层可以按相同主键 merge：
+
+```text
+trade_date
+ts_code
+label_fwd_5
+label_fwd_10
+```
+
+### 后续但不在本阶段实现
+
+* 构建 `label_fwd_5`
+* 做截面 IC
+* 做分层收益分析
+* 建立因子评估报告
+
+---
+
+## 7. 实现细则与约束
+
+### 7.1 统一字段名
+
+如果底层库里是 `date/code`，在因子层统一标准化为：
+
+```text
+trade_date
+ts_code
+```
+
+不要在因子层混用多套命名。
+
+### 7.2 统一排序
+
+所有 panel 在进入因子计算前必须：
+
+```python
+sort_values(["ts_code", "trade_date"])
+```
+
+### 7.3 rolling 规则
+
+所有 rolling/shift/pct_change 必须按股票分组执行：
+
+```python
+df.groupby("ts_code")[...]
+```
+
+### 7.4 因子只保留截面输出
+
+runner 输出时只保留目标交易日一行，不要把历史窗口全量写出到因子目录。
+
+### 7.5 不做过早优化
+
+第一版优先保证正确性，不追求：
+
+* 并行化极致
+* 缓存系统极致
+* 全市场一次性超大 panel
+
+优先保证逻辑正确、结构清晰、可扩展。
+
+---
+
+## 8. 推荐开发顺序
+
+请严格按以下顺序实施：
+
+1. `load_adj_factor()`
+2. `load_factor_panel()`
+3. `BaseFactor`
+4. `registry`
+5. 先实现 `ret_5 / ret_20 / ret_60`
+6. 再实现 `volatility_20`
+7. 再实现 `volume_ratio_5_20`
+8. `runner`
+9. `build_factors.py`
+10. `validators`
+
+不要一开始就并发、就做十几个因子、就做复杂技术指标。
+
+---
+
+## 9. 本阶段最终交付物
+
+Codex 需要产出这些内容：
+
+### 代码文件
+
+```text
+src/qfrf/factors/base.py
+src/qfrf/factors/panel.py
+src/qfrf/factors/registry.py
+src/qfrf/factors/momentum.py
+src/qfrf/factors/volatility.py
+src/qfrf/factors/liquidity.py
+src/qfrf/factors/runner.py
+src/qfrf/factors/validators.py
+scripts/build_factors.py
+```
+
+### 功能交付
+
+1. 能读取 daily + adj_factor 构造 panel
+2. 能按因子名批量计算
+3. 能按日期输出因子截面 parquet
+4. 能做基本质量检查
+
+### MVP 因子交付
+
+```text
+ret_5
+ret_20
+ret_60
+volatility_20
+volume_ratio_5_20
+```
+
+---
+
+## 10. 完成判定标准
+
+以下条件全部满足，视为本阶段完成：
+
+1. 指定日期可成功生成因子文件
+2. 指定日期区间可循环生成因子文件
+3. 输出文件字段完整且格式统一
+4. 5 个 MVP 因子结果可人工抽样验证
+5. 无明显未来函数问题
+6. 结果可直接被后续标签层读取
+
+---
+
+## 11. 给 Codex 的执行风格要求
+
+请按以下要求实现：
+
+1. 优先复用现有 data API，不要重复发明数据读取逻辑
+2. 代码保持模块化，小步提交
+3. 每个文件只承担单一职责
+4. 因子逻辑写成类，不要写成散乱 notebook 风格
+5. 为关键函数补最基本 docstring
+6. 对缺失值、重复键、分母为 0 等情况做显式处理
+7. 不要过度抽象，也不要一次性引入庞大框架
+8. 先确保 MVP 跑通，再考虑扩因子
+
+---
+
+如果你愿意，我下一条可以继续直接给你一版**更像任务单的 Codex Prompt**，就是那种可以直接复制给 Codex 执行的版本。
