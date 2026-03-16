@@ -1,15 +1,26 @@
-# QFRF 数据层
+# QFRF 项目说明（数据层 / 因子层 / 标签层）
 
 ## 概览
 
-当前数据层采用两阶段架构：
+当前架构为三层流水线：
 
 1. `Baostock -> MySQL 原始层`
-2. `MySQL 原始层 -> Parquet 处理层`
+2. `MySQL 原始层 -> 处理层 Parquet`
+3. `处理层/原始层 -> 因子与标签 Parquet`
 
-原始层更新与处理层导出解耦，可独立运行。
+其中因子与标签采用按交易日分区写盘，统一 key 为 `trade_date + ts_code`。
 
-## 当前功能
+## 功能扫描基线（代码实扫）
+
+以下信息来自对当前工作区代码与 CLI 的实际扫描（`2026-03-16`）：
+
+- 因子脚本：`scripts/build_factors.py` 已支持 `--merge-existing`、`--chunk-size`、checkpoint/resume、并发 workers。
+- 标签脚本：`scripts/build_labels.py` 已支持 `--chunk-size`、checkpoint/resume、并发 workers。
+- 因子注册表：当前可列出因子总数为 `21`（`python scripts/build_factors.py --list-factors`）。
+- 人工验收脚本：已归类到 `scripts/audit/`。
+- 测试规模：`pytest --collect-only -q` 收集到 `36` 个用例；最近一次全量执行结果为 `36 passed`。
+
+## 当前已实现功能
 
 ### 1) 原始数据入库（Baostock -> MySQL）
 
@@ -17,150 +28,177 @@
 
 - `python scripts/ingest_raw_to_mysql.py --mode incremental`
 - `python scripts/ingest_raw_to_mysql.py --mode full`
+- `python scripts/ingest_dividend_events_to_mysql.py --mode incremental --year_type operate`
 
-行为：
+能力：
 
 - 入库表：
   - `daily_quotes_raw`
   - `benchmarks_raw`
-  - `dividend_events_raw`（分红送转事件，新增）
-- `incremental` 模式：
-  - 默认更新最近 7 天（可用 `--start/--end` 覆盖）
-  - 主键冲突直接跳过（`INSERT IGNORE`）
-- `full` 模式：
-  - 从零重建
-- 断点续跑（默认开启）：
-  - checkpoint 文件：`artifacts/ingestion_checkpoints/*.json`
-  - 同一组参数重复运行会自动跳过已完成任务
-- 终端实时进度：
-  - 已完成/总数
-  - 成功/失败数
-  - 平均每只耗时
-  - ETA
+  - `dividend_events_raw`
+- 增量 / 全量两种模式
+- 断点续跑：
+  - 行情：`artifacts/ingestion_checkpoints/*.json`
+  - 分红：`dividend_events_checkpoint` 表
+- 进度显示支持 `done/failed/avg/eta`，断点恢复后按本轮实际执行任务计算 `avg/eta`
 
-### 2) 处理层导出（MySQL -> Parquet）
+### 2) 复权因子构建（MySQL）
+
+脚本：
+
+- `python scripts/build_adj_factor_daily.py --mode incremental --adj_type backward`
+
+能力：
+
+- 输出表：`adj_factor_daily(date, code, adj_factor)`
+- 支持 `backward`（后复权）和 `forward`（前复权）
+
+### 3) 处理层导出（MySQL -> Parquet）
 
 脚本：
 
 - `python scripts/export_processed_from_mysql.py --mode incremental --out_dir data/processed`
 - `python scripts/export_processed_from_mysql.py --mode full --out_dir data/processed`
 
-行为：
-
-- `incremental` 模式：
-  - 默认基于 `out_dir` 已存在产物增量导出（从最后一个已导出日期的下一天开始）
-  - 如需回补/重刷区间：显式传 `--start/--end`（会重写该区间的分区文件）
-- `full` 模式：
-  - 清空并全量重建 `out_dir` 下的处理层产物
-
-分红送转事件入库（新增）：
-
-- `python scripts/ingest_dividend_events_to_mysql.py --mode incremental --year_type operate`
-- 断点续跑（默认开启）：
-  - checkpoint 表：`dividend_events_checkpoint`
-  - 重启同命令会自动跳过已完成 `code-year-year_type` 任务
-  - 如需重置断点：追加 `--reset_checkpoint`
-
-复权因子构建（新增）：
-
-- `python scripts/build_adj_factor_daily.py --mode incremental --adj_type backward`
-- 产出表：`adj_factor_daily(date, code, adj_factor)`
-- 口径支持：
-  - `backward`：后复权（默认，回测与因子计算建议使用）
-  - `forward`：前复权
-
 输出：
 
 - `data/processed/daily_by_date/date=YYYY-MM-DD/part-00000.parquet`
-- `data/processed/calendar.parquet`
 - `data/processed/universe/date=YYYY-MM-DD.parquet`
+- `data/processed/calendar.parquet`
 - `data/processed/reconcile.json`
 
-### 3) 统一读取 API（MySQL 后端）
+### 4) 因子层构建与校验
 
-实现文件：`src/qfrf/data/api.py`
+脚本：
+
+- `python scripts/build_factors.py ...`
+- `python scripts/validate_factors_range.py ...`
+
+能力：
+
+- 因子注册/依赖/lookback 统一管理（registry）
+- 分区输出：`data/factors/date=YYYY-MM-DD/part-00000.parquet`
+- 支持 catalog 输出：`data/factors/_meta/factor_catalog.json`
+- 支持断点续跑与并发构建
+- 支持 `--chunk-size` 分块构建（range 模式）以复用面板加载
+- 支持 `--merge-existing`：增量补算新因子时与既有分区按 key 合并，保留未重算旧列，同名列覆盖
+- 校验能力：缺失率、Inf、分布统计、区间报告
+
+当前基础技术因子（已接入）：
+
+- 动量：`ret_1, ret_3, ret_5, ret_10, ret_20, ret_60, ret_120`
+- 波动率：`volatility_5, volatility_10, volatility_20, volatility_60`
+- 成交量：`volume_ratio_5_20, volume_mean_5, volume_mean_20, volume_std_20, volume_ratio_10_60`
+- 价格位置：`price_position_20, price_position_60, price_position_120`
+- 振幅：`amplitude_5, amplitude_20`
+
+### 5) 标签层构建
+
+脚本：
+
+- `python scripts/build_labels.py ...`
+
+能力：
+
+- 前瞻收益标签：`label_fwd_{horizon}`
+- 分区输出：`data/labels/date=YYYY-MM-DD/part-00000.parquet`
+- 支持断点续跑与并发
+- 支持 `--chunk-size` 分块构建（range 模式）复用面板加载
+
+### 6) 统一读取 API
+
+实现：`src/qfrf/data/api.py`
 
 - `get_calendar(start, end)`
 - `get_universe(date, min_history=60, exclude_st=True, require_trading=True, mode="error")`
 - `load_daily(symbols, start, end, fields=None)`
+- `load_adj_factor(symbols, start, end)`
 
-### 4) 数据质量与测试
+### 7) 质量与测试
 
-质量报告：
+- 数据质量报告：
+  - `python scripts/data_quality_report.py --processed_dir data/processed --out artifacts/reports/data_quality.md`
+- 测试：
+  - `pytest -q`
+  - 最近一次本地全量结果：`2026-03-16`，`36 passed`
 
-- `python scripts/data_quality_report.py --processed_dir data/processed --out artifacts/reports/data_quality.md`
+## 关键工程约束（当前）
 
-验收测试：
+- 因子与标签分区路径固定：`date=YYYY-MM-DD/part-00000.parquet`
+- 因子 key 固定：`trade_date + ts_code`
+- `build_factors` 在 `merge_existing=True` 时：
+  - 已有分区 key 不唯一或缺 key 直接报错
+  - 合并前后强校验 key 集与行数
+- 构建脚本 checkpoint 签名已包含核心参数（含 `chunk_size`）
 
-- `pytest -q`
-
-## 定时任务（Cron）
-
-新增脚本：
-
-- `scripts/cron_update_db.sh`
-
-脚本会按顺序执行以下增量更新：
-
-1. `ingest_raw_to_mysql.py`
-2. `ingest_dividend_events_to_mysql.py`
-3. `build_adj_factor_daily.py`
-
-每天 21:00 执行示例（Linux crontab）：
-
-```bash
-0 21 * * * /path/to/repo/scripts/cron_update_db.sh >> /path/to/repo/artifacts/logs/cron_update_db.log 2>&1
-```
-
-## 当前业务假设
-
-- `tradestatus == 1` 视为可交易。
-- `isST == 1` 视为 ST。
-- Universe 过滤规则包括：
-  - 最小历史长度（`min_history`）
-  - 可选 ST 剔除
-  - 可选交易状态要求
-  - `volume > 0` 且 `close > 0`
-- 研究日历为交集：
-  - 基准日历（优先 `sh.000300`，回退 `sh.000001`）
-  - 个股交易日
-
-## 仓库结构（数据层）
+## 项目结构
 
 - `configs/data.yaml`：路径与 MySQL 配置
-- `src/qfrf/common/`：配置与日志
-- `src/qfrf/data/`：
-  - `ingest_raw_to_mysql.py`（原始入库）
-  - `export_processed_from_mysql.py`（处理层导出）
-  - `api.py`（数据读取接口）
-  - `schema.py`（字段映射/标准化）
-- `scripts/`：
+- `src/qfrf/common/`
+  - `config.py`：配置加载
+  - `logging.py`：日志工具
+  - `checkpoint.py`：JSON checkpoint
+  - `mysql.py`：MySQL 配置与引擎公共能力
+  - `stock.py`：股票代码判定与 Baostock 结果解析公共能力
+- `src/qfrf/data/`
   - `ingest_raw_to_mysql.py`
+  - `ingest_dividend_events_to_mysql.py`
+  - `adj_factor_builder.py`
+  - `export_processed_from_mysql.py`
+  - `api.py`
+  - `schema.py`
+- `src/qfrf/factors/`
+  - `registry.py` / `runner.py` / `panel.py` / `validators.py` / `reporting.py`
+  - `momentum.py` / `volatility.py` / `liquidity.py` / `volume.py` / `price_position.py` / `amplitude.py`
+- `src/qfrf/labels/`
+  - `builder.py`
+- `scripts/`
+  - `build_factors.py`
+  - `validate_factors_range.py`
+  - `build_labels.py`
+  - `build_adj_factor_daily.py`
+  - `ingest_raw_to_mysql.py`
+  - `ingest_dividend_events_to_mysql.py`
   - `export_processed_from_mysql.py`
   - `data_quality_report.py`
-- `tests/data/`：数据层测试集
+  - `merge_factors_labels_demo.py`
+  - `audit/`
+    - `audit_factor_partition_columns.py`
+    - `check_factor_values_sample.py`
+    - `check_amplitude_fallback.py`
+- `tests/`
+  - `tests/factors/`
+  - `tests/labels/`
 
-## 后续开发方向
+## 常用命令示例
 
-1. 扩展数据域：
-- 行业分类
-- 公司行为（分红/送转/配股/拆并）
-- 财务与因子数据
+### 因子（区间 + 分块 + 断点）
 
-2. 建立完整复权体系：
-- 存储每日复权因子
-- 支持原始价 / 前复权 / 后复权统一视图
+```powershell
+python scripts/build_factors.py --start 2025-01-01 --end 2025-03-01 --out-dir data/factors --chunk-size 20 --workers 4
+```
 
-3. 增强入库稳定性：
-- 标的级断点续传
-- 失败队列与持久化重试
-- 更稳健的网络重试/退避策略
+### 因子补算并保留旧列
 
-4. 优化存储与查询性能：
-- MySQL 批量写入策略优化
-- 大表分区策略
-- Parquet 压缩与布局优化
+```powershell
+python scripts/build_factors.py --date 2025-01-10 --factors ret_1,ret_3,ret_10,ret_120 --out-dir data/factors --overwrite --merge-existing
+```
 
-5. 强化质量治理：
-- 异常检测（分布漂移、停更、空值趋势）
-- 自动生成质量报告与 CI 闸门
+### 标签（区间 + 分块）
+
+```powershell
+python scripts/build_labels.py --start 2025-01-01 --end 2025-03-01 --out-dir data/labels --chunk-size 20 --workers 4
+```
+
+### 人工验收辅助（因子分区）
+
+```powershell
+# 1) 查看某日分区全部列，并按 key/旧因子/新因子分组
+python scripts/audit/audit_factor_partition_columns.py --date 2025-01-10 --factors-dir data/factors
+
+# 2) 抽样检查 ret_120 / price_position_120 / amplitude_20 的缺失率、Inf、分位数与异常值
+python scripts/audit/check_factor_values_sample.py --date 2025-01-10 --factors-dir data/factors --sample-size 500 --random-state 42
+
+# 3) 检查 amplitude 是否触发 high/low 回退（未使用 adj_high/adj_low）
+python scripts/audit/check_amplitude_fallback.py --date 2025-01-10 --min-history 121
+```
