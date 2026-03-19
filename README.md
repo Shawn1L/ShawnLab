@@ -22,7 +22,7 @@
 - 覆盖率报告：已提供 `scripts/audit/factor_nan_coverage_report.py`，用于统计每个因子的首次可用日与稳定可用日。
 - 回测脚本：已提供 `scripts/run_factor_topk_backtest.py`，支持基于 `data/processed` + `data/factors` 的 TopK 因子回测。
 - 人工验收脚本：已归类到 `scripts/audit/`。
-- 测试规模：`pytest --collect-only -q` 当前收集到 `51` 个用例。
+- 测试规模：`pytest --collect-only -q` 当前收集到 `55` 个用例。
 
 ## 当前已实现功能
 
@@ -150,13 +150,42 @@
   - 最大持仓权重约束
   - 输出 `summary.json`、`equity_curve.parquet`、`trades.parquet`、`positions.parquet`
 
-### 8) 质量与测试
+### 8) 因子研究评估（IC / RankIC / 分组收益）
+
+脚本：
+
+- `python scripts/evaluate_factor.py ...`
+- `python scripts/evaluate_factor_range.py ...`
+
+能力：
+
+- 统一加载 `data/factors` 与 `data/labels`，按 `trade_date + ts_code` 对齐
+- 提供研究侧预处理：
+  - `factor_nan_policy`
+  - `label_nan_policy`
+  - `winsorize_method`
+  - `standardize`
+- 计算单因子评估结果：
+  - `daily_ic.parquet`
+  - `rolling_ic.parquet`
+  - `daily_quantile_returns.parquet`
+  - `daily_spread.parquet`
+  - `factor_distribution.parquet`
+  - `summary.json`
+  - `report.md`
+- 汇总字段口径：
+  - `ic_valid_days`：实际算出 IC 的有效交易日数
+  - `coverage_days`：成功加载并参与覆盖率统计的交易日数
+  - `spread_unavailable_days`：因分组退化或缺少 top/bottom quantile 而无法计算 spread 的交易日数
+- 支持批量输出 `artifacts/research_batch/factor_summary.csv`
+
+### 9) 质量与测试
 
 - 数据质量报告：
   - `python scripts/data_quality_report.py --processed_dir data/processed --out artifacts/reports/data_quality.md`
 - 测试：
   - `pytest -q`
-  - 当前 `pytest --collect-only -q` 收集到 `51` 个用例
+  - 当前 `pytest --collect-only -q` 收集到 `55` 个用例
   - 其中回测测试位于 `tests/backtest/`
 
 ## 关键工程约束（当前）
@@ -266,10 +295,16 @@ python scripts/audit/factor_nan_coverage_report.py --start 2018-01-03 --end 2026
 	  - `datafeed.py` / `engine.py` / `strategy.py`
 	  - `portfolio.py` / `execution.py` / `risk.py`
 	  - `analytics.py` / `selector.py` / `signals.py` / `events.py`
+	- `src/qfrf/research/`
+	  - `base.py` / `loaders.py` / `preprocess.py`
+	  - `ic.py` / `quantile.py` / `metrics.py`
+	  - `report.py` / `types.py`
 	- `scripts/`
 	  - `build_factors.py`
 	  - `validate_factors_range.py`
 	  - `build_labels.py`
+	  - `evaluate_factor.py`
+	  - `evaluate_factor_range.py`
 	  - `build_adj_factor_daily.py`
   - `ingest_raw_to_mysql.py`
   - `ingest_dividend_events_to_mysql.py`
@@ -311,6 +346,18 @@ python scripts/build_labels.py --start 2025-01-01 --end 2025-03-01 --out-dir dat
 
 ```powershell
 python scripts/run_factor_topk_backtest.py --start 2025-01-02 --end 2025-03-31 --factor_name ret_20 --k 50 --rebalance_freq weekly --benchmark sh.000300 --out_dir artifacts/backtest_ret20_top50
+```
+
+### 单因子研究评估
+
+```powershell
+python scripts/evaluate_factor.py --start 2025-01-02 --end 2025-03-31 --factors-dir data/factors --labels-dir data/labels --factor-name ret_20 --label-name label_fwd_5 --quantiles 10 --out-dir artifacts/research/ret_20/label_fwd_5
+```
+
+### 批量因子研究评估
+
+```powershell
+python scripts/evaluate_factor_range.py --start 2025-01-02 --end 2025-03-31 --factors-dir data/factors --labels-dir data/labels --factor-names ret_5,ret_10,ret_20 --label-name label_fwd_5 --out-dir artifacts/research_batch
 ```
 
 ### 人工验收辅助（因子分区）
