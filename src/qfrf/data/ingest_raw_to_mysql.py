@@ -155,11 +155,6 @@ def _query_history(code: str, fields: Sequence[str], start_date: str, end_date: 
     if df.empty:
         return df
 
-    # Strict fetch contract: raw response must not contain missing values.
-    check_df = df.replace("", pd.NA)
-    bad_cols = [c for c in check_df.columns if check_df[c].isna().any()]
-    if bad_cols:
-        raise RuntimeError(f"raw data contains missing values for {code}, columns={bad_cols}")
     return df
 
 
@@ -254,9 +249,16 @@ def _normalize_df(df: pd.DataFrame, fields: Sequence[str]) -> pd.DataFrame:
     numeric_cols = [c for c in out.columns if c not in ("date", "code")]
     for col in numeric_cols:
         out[col] = pd.to_numeric(out[col], errors="coerce")
-    if out[numeric_cols].isna().any().any():
-        bad_cols = out[numeric_cols].columns[out[numeric_cols].isna().any()].tolist()
-        raise RuntimeError(f"normalized data still has NaN columns={bad_cols}")
+
+    # Some suspended days from upstream may have missing turnover/amount-like fields.
+    for col in ("volume", "amount", "turn", "pctChg"):
+        if col in out.columns:
+            out[col] = out[col].fillna(0.0)
+
+    # Keep stable OHLC records only; drop rows with broken core prices.
+    required_price_cols = [c for c in ("open", "high", "low", "close", "preclose") if c in out.columns]
+    if required_price_cols:
+        out = out[~out[required_price_cols].isna().any(axis=1)]
 
     out = out.drop_duplicates(subset=["date", "code"], keep="last")
     return out

@@ -159,7 +159,7 @@ def build_factors_for_date(
         return pd.read_parquet(output_path)
 
     lookback = max_lookback(names)
-    required_min_history = int(lookback) + 1
+    required_min_history = 1
     effective_min_history = (
         required_min_history if min_history is None else max(int(min_history), required_min_history)
     )

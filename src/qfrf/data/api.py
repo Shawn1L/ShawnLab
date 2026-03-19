@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import List
+from typing import Dict, List, Sequence
 
 import pandas as pd
 from sqlalchemy import text
@@ -168,6 +168,79 @@ def get_universe(date, min_history=60, exclude_st=True, require_trading=True, mo
     if df.empty:
         return []
     return df["symbol"].astype(str).dropna().tolist()
+
+
+def get_universe_by_dates(
+    dates: Sequence[str],
+    min_history: int = 60,
+    exclude_st: bool = True,
+    require_trading: bool = True,
+) -> Dict[str, List[str]]:
+    """
+    Batch universe query for a list of trading dates.
+    Uses one SQL with window history count; falls back handled by caller if needed.
+    """
+    if not dates:
+        return {}
+
+    norm_dates = sorted({_to_date_str(d) for d in dates})
+    min_date = norm_dates[0]
+    max_date = norm_dates[-1]
+    out: Dict[str, List[str]] = {d: [] for d in norm_dates}
+
+    with _engine().connect() as conn:
+        placeholders = []
+        params = {
+            "min_date": min_date,
+            "max_date": max_date,
+            "min_history": int(min_history),
+            "require_trading": 1 if bool(require_trading) else 0,
+            "exclude_st": 1 if bool(exclude_st) else 0,
+        }
+        for i, d in enumerate(norm_dates):
+            k = f"d_{i}"
+            params[k] = d
+            placeholders.append(f":{k}")
+
+        sql = text(
+            f"""
+            WITH hist AS (
+                SELECT
+                    `date`,
+                    `code`,
+                    `tradestatus`,
+                    `isST`,
+                    `volume`,
+                    `close`,
+                    COUNT(*) OVER (
+                        PARTITION BY `code`
+                        ORDER BY `date`
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    ) AS hist_n
+                FROM daily_quotes_raw
+                WHERE `date` <= :max_date
+            )
+            SELECT `date` AS trade_date, `code` AS symbol
+            FROM hist
+            WHERE `date` BETWEEN :min_date AND :max_date
+              AND `date` IN ({", ".join(placeholders)})
+              AND hist_n >= :min_history
+              AND (:require_trading = 0 OR tradestatus = 1)
+              AND (:exclude_st = 0 OR isST = 0)
+              AND volume > 0
+              AND close > 0
+            ORDER BY `date`, `code`
+            """
+        )
+        df = pd.read_sql_query(sql, conn, params=params)
+
+    if df.empty:
+        return out
+    df["trade_date"] = pd.to_datetime(df["trade_date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    df["symbol"] = df["symbol"].astype(str)
+    for d, g in df.groupby("trade_date", sort=False):
+        out[str(d)] = g["symbol"].tolist()
+    return out
 
 
 def load_daily(symbols, start, end, fields=None) -> pd.DataFrame:

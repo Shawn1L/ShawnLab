@@ -25,7 +25,7 @@ from qfrf.factors import (  # noqa: E402
     max_lookback,
     sample_manual_recalc_check,
 )
-from qfrf.data.api import get_calendar, get_universe  # noqa: E402
+from qfrf.data.api import get_calendar, get_universe, get_universe_by_dates  # noqa: E402
 from qfrf.common.checkpoint import CheckpointStore  # noqa: E402
 from qfrf.common.date_batch import execute_date_batch  # noqa: E402
 
@@ -182,7 +182,7 @@ def main() -> None:
     checkpoint_enabled = False if bool(args.no_checkpoint) else bool(args.checkpoint_enabled)
     resume = False if bool(args.no_resume) else bool(args.resume)
     workers = max(1, int(args.workers))
-    required_min_history = int(max_lookback(factor_names)) + 1
+    required_min_history = 1
     effective_min_history = (
         required_min_history
         if args.min_history is None
@@ -274,14 +274,25 @@ def main() -> None:
 
         date_universe: dict[str, list[str]] = {}
         union_symbols: set[str] = set()
-        for d in chunk_dates:
-            syms = get_universe(
-                date=d,
+        try:
+            batch_uni = get_universe_by_dates(
+                dates=chunk_dates,
                 min_history=effective_min_history,
                 exclude_st=exclude_st,
                 require_trading=require_trading,
-                mode="error",
             )
+        except Exception:
+            batch_uni = {}
+        for d in chunk_dates:
+            syms = batch_uni.get(d) if batch_uni else None
+            if syms is None:
+                syms = get_universe(
+                    date=d,
+                    min_history=effective_min_history,
+                    exclude_st=exclude_st,
+                    require_trading=require_trading,
+                    mode="error",
+                )
             if not syms:
                 return [("failed", d, f"Universe empty at {d}.")]
             date_universe[d] = syms

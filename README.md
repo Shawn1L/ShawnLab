@@ -12,13 +12,16 @@
 
 ## 功能扫描基线（代码实扫）
 
-以下信息来自对当前工作区代码与 CLI 的实际扫描（`2026-03-16`）：
+以下信息来自对当前工作区代码与 CLI 的实际扫描（`2026-03-19`）：
 
 - 因子脚本：`scripts/build_factors.py` 已支持 `--merge-existing`、`--chunk-size`、checkpoint/resume、并发 workers。
 - 标签脚本：`scripts/build_labels.py` 已支持 `--chunk-size`、checkpoint/resume、并发 workers。
 - 因子注册表：当前可列出因子总数为 `21`（`python scripts/build_factors.py --list-factors`）。
+- 因子窗口语义：早期日期保留样本，长窗口因子在历史不足时写 `NaN`，不再因最长 lookback 导致整日 `Universe empty`。
+- 研究数据入口：已提供统一 `NaN` 处理函数 `prepare_research_dataset(...)`。
+- 覆盖率报告：已提供 `scripts/audit/factor_nan_coverage_report.py`，用于统计每个因子的首次可用日与稳定可用日。
 - 人工验收脚本：已归类到 `scripts/audit/`。
-- 测试规模：`pytest --collect-only -q` 收集到 `36` 个用例；最近一次全量执行结果为 `36 passed`。
+- 测试规模：`pytest --collect-only -q` 当前收集到 `51` 个用例。
 
 ## 当前已实现功能
 
@@ -82,6 +85,9 @@
 - 支持断点续跑与并发构建
 - 支持 `--chunk-size` 分块构建（range 模式）以复用面板加载
 - 支持 `--merge-existing`：增量补算新因子时与既有分区按 key 合并，保留未重算旧列，同名列覆盖
+- 长窗口不足时保留样本并写 `NaN`：
+  - 例如 `price_position_120`、`ret_120` 在早期日期会保留该股票行，但对应列为 `NaN`
+  - 不再因为最长窗口不足而把整天样本过滤为空
 - 校验能力：缺失率、Inf、分布统计、区间报告
 
 当前基础技术因子（已接入）：
@@ -104,6 +110,7 @@
 - 分区输出：`data/labels/date=YYYY-MM-DD/part-00000.parquet`
 - 支持断点续跑与并发
 - 支持 `--chunk-size` 分块构建（range 模式）复用面板加载
+- 未来窗口不足时 label 列写 `NaN`，保留样本行
 
 ### 6) 统一读取 API
 
@@ -120,16 +127,89 @@
   - `python scripts/data_quality_report.py --processed_dir data/processed --out artifacts/reports/data_quality.md`
 - 测试：
   - `pytest -q`
-  - 最近一次本地全量结果：`2026-03-16`，`36 passed`
+  - 当前 `pytest --collect-only -q` 收集到 `51` 个用例
 
 ## 关键工程约束（当前）
 
 - 因子与标签分区路径固定：`date=YYYY-MM-DD/part-00000.parquet`
 - 因子 key 固定：`trade_date + ts_code`
+- 因子/标签的窗口不足语义统一为“保留样本，列值写 `NaN`”
 - `build_factors` 在 `merge_existing=True` 时：
   - 已有分区 key 不唯一或缺 key 直接报错
   - 合并前后强校验 key 集与行数
 - 构建脚本 checkpoint 签名已包含核心参数（含 `chunk_size`）
+
+## 研究数据 NaN 规则
+
+研究数据建议统一走 `factor + label -> prepare_research_dataset(...)`：
+
+- 实现：`src/qfrf/factors/interface.py`
+- 默认建议：
+  - `factor_nan_policy="cross_section_median"`
+  - `label_nan_policy="drop"`
+
+含义：
+
+- factor 缺失：
+  - 先按 `trade_date` 做横截面中位数填充
+  - 仍为空的样本再删除
+- label 缺失：
+  - 直接删除，不进入监督学习样本
+
+支持的策略：
+
+- `factor_nan_policy`
+  - `cross_section_median`
+  - `drop`
+  - `keep`
+- `label_nan_policy`
+  - `drop`
+  - `keep`
+
+现有示例脚本也已接入该规则：
+
+```powershell
+python scripts/merge_factors_labels_demo.py --date 2025-01-10 --factors-dir data/factors --labels-dir data/labels --horizons 5,10 --factor-nan-policy cross_section_median --label-nan-policy drop
+```
+
+## 因子 NaN Coverage Report
+
+新增脚本：
+
+- `scripts/audit/factor_nan_coverage_report.py`
+
+作用：
+
+- 统计每个因子的：
+  - `first_present_date`
+  - `first_non_nan_date`
+  - `stable_available_date`
+
+其中 `stable_available_date` 默认定义为：
+
+- `null_ratio <= 0.05`
+- 连续 `20` 个交易日满足
+
+命令示例：
+
+```powershell
+python scripts/audit/factor_nan_coverage_report.py --start 2018-01-03 --end 2026-03-18 --factors-dir data/factors
+```
+
+输出文件：
+
+- `artifacts/reports/factor_nan_coverage_report.json`
+- `artifacts/reports/factor_nan_coverage_report.csv`
+
+当前工作区中的关键结果：
+
+- `price_position_60`: `2018-04-02`
+- `price_position_120`: `2018-07-02`
+- `ret_60`: `2018-04-03`
+- `ret_120`: `2018-07-03`
+- `volatility_60`: `2018-04-03`
+- `volume_ratio_10_60`: `2018-04-02`
+- `amplitude_20`: `2018-01-29`
 
 ## 项目结构
 
@@ -164,6 +244,7 @@
   - `merge_factors_labels_demo.py`
   - `audit/`
     - `audit_factor_partition_columns.py`
+    - `factor_nan_coverage_report.py`
     - `check_factor_values_sample.py`
     - `check_amplitude_fallback.py`
 - `tests/`
@@ -199,6 +280,9 @@ python scripts/audit/audit_factor_partition_columns.py --date 2025-01-10 --facto
 # 2) 抽样检查 ret_120 / price_position_120 / amplitude_20 的缺失率、Inf、分位数与异常值
 python scripts/audit/check_factor_values_sample.py --date 2025-01-10 --factors-dir data/factors --sample-size 500 --random-state 42
 
-# 3) 检查 amplitude 是否触发 high/low 回退（未使用 adj_high/adj_low）
+# 3) 输出各因子的首次可用日 / 稳定可用日
+python scripts/audit/factor_nan_coverage_report.py --start 2018-01-03 --end 2026-03-18 --factors-dir data/factors
+
+# 4) 检查 amplitude 是否触发 high/low 回退（未使用 adj_high/adj_low）
 python scripts/audit/check_amplitude_fallback.py --date 2025-01-10 --min-history 121
 ```

@@ -315,6 +315,16 @@ def _query_dividend(code: str, year: int, year_type: str, retries: int = 2, retr
     for i in range(max(1, retries)):
         try:
             rs = bs.query_dividend_data(code=code, year=str(year), yearType=year_type)
+            if rs.error_code == "10001001":
+                # Session expired / not logged in; relogin and retry in-place.
+                try:
+                    bs.logout()
+                except Exception:
+                    pass
+                lg = bs.login()
+                if lg.error_code != "0":
+                    raise RuntimeError(f"relogin failed: {lg.error_code} {lg.error_msg}")
+                raise RuntimeError(f"query_dividend_data failed: {rs.error_code} {rs.error_msg}")
             if rs.error_code != "0":
                 raise RuntimeError(f"query_dividend_data failed: {rs.error_code} {rs.error_msg}")
             return iter_baostock_rs(rs)
@@ -454,7 +464,11 @@ def build_dividend_events_raw(
                         {"code": code, "year_type": year_type},
                     ).fetchone()
                     if row and row[0] is not None:
-                        code_start = max(DEFAULT_START_YEAR, int(row[0]) - int(max(1, lookback_years)) + 1)
+                        code_start = max(
+                            start_year,
+                            DEFAULT_START_YEAR,
+                            int(row[0]) - int(max(1, lookback_years)) + 1,
+                        )
                 for y in range(int(code_start), end_year + 1):
                     task_plan.append((code, y))
 

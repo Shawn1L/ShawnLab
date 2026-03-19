@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import json
 import pandas as pd
@@ -118,3 +118,86 @@ def write_range_reports(
     out_json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     out_md_path.write_text(render_range_report_markdown(report), encoding="utf-8")
     return out_json_path, out_md_path
+
+
+def collect_factor_nan_coverage_report(
+    start: str,
+    end: str,
+    factors_dir: str | Path,
+    factor_columns: Iterable[str] | None = None,
+    *,
+    stable_null_ratio_threshold: float = 0.05,
+    stable_consecutive_dates: int = 20,
+) -> dict[str, object]:
+    start_str = _to_date_str(start)
+    end_str = _to_date_str(end)
+    calendar = [pd.Timestamp(d).strftime("%Y-%m-%d") for d in get_calendar(start=start_str, end=end_str)]
+
+    per_date: list[dict[str, object]] = []
+    requested_columns = [str(c) for c in factor_columns] if factor_columns is not None else None
+    discovered_columns: list[str] = []
+
+    for date_str in calendar:
+        try:
+            df = load_factor_cross_section(trade_date=date_str, out_dir=factors_dir, columns=requested_columns)
+        except FileNotFoundError:
+            per_date.append({"trade_date": date_str, "rows": 0, "available": False, "null_ratio": {}})
+            continue
+
+        cols = requested_columns if requested_columns is not None else [c for c in df.columns if c not in {"trade_date", "ts_code"}]
+        if requested_columns is None:
+            for c in cols:
+                if c not in discovered_columns:
+                    discovered_columns.append(c)
+
+        null_ratio = {}
+        rows = len(df)
+        for col in cols:
+            if col not in df.columns:
+                null_ratio[col] = 1.0
+                continue
+            null_ratio[col] = float(pd.to_numeric(df[col], errors="coerce").isna().mean()) if rows > 0 else 1.0
+        per_date.append({"trade_date": date_str, "rows": rows, "available": True, "null_ratio": null_ratio})
+
+    cols = requested_columns if requested_columns is not None else discovered_columns
+    by_factor: dict[str, dict[str, object]] = {}
+    for col in cols:
+        factor_dates = []
+        for item in per_date:
+            ratio = item["null_ratio"].get(col)
+            if ratio is None:
+                continue
+            factor_dates.append((item["trade_date"], float(ratio), int(item["rows"])))
+
+        first_present_date = next((d for d, _, rows in factor_dates if rows > 0), None)
+        first_non_nan_date = next((d for d, ratio, rows in factor_dates if rows > 0 and ratio < 1.0), None)
+
+        stable_start = None
+        consec = 0
+        for d, ratio, rows in factor_dates:
+            ok = rows > 0 and ratio <= float(stable_null_ratio_threshold)
+            consec = consec + 1 if ok else 0
+            if consec >= int(stable_consecutive_dates):
+                stable_start = factor_dates[factor_dates.index((d, ratio, rows)) - int(stable_consecutive_dates) + 1][0]
+                break
+
+        by_factor[col] = {
+            "first_present_date": first_present_date,
+            "first_non_nan_date": first_non_nan_date,
+            "stable_available_date": stable_start,
+            "stable_null_ratio_threshold": float(stable_null_ratio_threshold),
+            "stable_consecutive_dates": int(stable_consecutive_dates),
+        }
+
+    return {
+        "summary": {
+            "start": start_str,
+            "end": end_str,
+            "calendar_dates": len(calendar),
+            "factor_count": len(cols),
+            "stable_null_ratio_threshold": float(stable_null_ratio_threshold),
+            "stable_consecutive_dates": int(stable_consecutive_dates),
+        },
+        "factors": by_factor,
+        "per_date": per_date,
+    }

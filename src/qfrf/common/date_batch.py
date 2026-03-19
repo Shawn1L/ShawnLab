@@ -71,14 +71,51 @@ def execute_date_batch(
     if run_chunk is not None and int(chunk_size) > 1:
         abort_error: RuntimeError | None = None
         step = max(1, int(chunk_size))
-        for i in range(0, len(pending_dates), step):
-            chunk = pending_dates[i : i + step]
-            chunk_results = run_chunk(chunk)
-            for status, date_str, err in chunk_results:
-                abort_error = _handle_result(status, date_str, err) or abort_error
-            if abort_error is not None:
-                checkpoint.flush(force=True)
-                raise abort_error
+        chunks: list[list[str]] = [pending_dates[i : i + step] for i in range(0, len(pending_dates), step)]
+        max_workers = max(1, min(int(workers), len(chunks)))
+        if max_workers <= 1:
+            for chunk in chunks:
+                chunk_results = run_chunk(chunk)
+                for status, date_str, err in chunk_results:
+                    abort_error = _handle_result(status, date_str, err) or abort_error
+                if abort_error is not None:
+                    checkpoint.flush(force=True)
+                    raise abort_error
+        else:
+            in_flight = {}
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                chunk_iter = iter(chunks)
+                for _ in range(max_workers):
+                    try:
+                        c = next(chunk_iter)
+                    except StopIteration:
+                        break
+                    fut = pool.submit(run_chunk, c)
+                    in_flight[fut] = c
+
+                while in_flight:
+                    done_futs, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done_futs:
+                        _ = in_flight.pop(fut)
+                        chunk_results = fut.result()
+                        for status, date_str, err in chunk_results:
+                            abort_error = _handle_result(status, date_str, err) or abort_error
+                        if abort_error is not None:
+                            for f in list(in_flight.keys()):
+                                f.cancel()
+                            in_flight.clear()
+                            break
+
+                        try:
+                            nc = next(chunk_iter)
+                            nf = pool.submit(run_chunk, nc)
+                            in_flight[nf] = nc
+                        except StopIteration:
+                            pass
+
+                    if abort_error is not None:
+                        checkpoint.flush(force=True)
+                        raise abort_error
     else:
         max_workers = max(1, int(workers))
         in_flight = {}
