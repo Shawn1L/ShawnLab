@@ -22,7 +22,6 @@ from qfrf.factors import (  # noqa: E402
     get_required_history_start,
     list_factors,
     load_factor_panel,
-    max_lookback,
     sample_manual_recalc_check,
 )
 from qfrf.data.api import get_calendar, get_universe, get_universe_by_dates  # noqa: E402
@@ -62,7 +61,7 @@ def parse_args() -> argparse.Namespace:
         "--min-history",
         type=int,
         default=None,
-        help="Minimum trading history rows for universe (default: auto by factor lookback).",
+        help="Minimum trading history rows for universe (default: 1).",
     )
     parser.add_argument("--include-st", action="store_true", help="Include ST stocks in universe.")
     parser.add_argument("--allow-suspended", action="store_true", help="Include suspended stocks.")

@@ -16,7 +16,4 @@ class PortfolioConstraints:
             if w <= 0:
                 continue
             clipped[code] = min(w, self.max_position_weight)
-        total = float(sum(clipped.values()))
-        if total <= 0:
-            return {}
-        return {code: w / total for code, w in clipped.items()}
+        return clipped

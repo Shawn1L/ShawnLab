@@ -43,7 +43,13 @@ class BacktestEngine:
         self.datafeed = datafeed
         self.strategy = strategy
         self.config = config
-        self.portfolio = Portfolio(initial_cash=config.initial_cash, lot_size=config.lot_size)
+        self.portfolio = Portfolio(
+            initial_cash=config.initial_cash,
+            lot_size=config.lot_size,
+            commission_rate=config.commission_rate,
+            stamp_tax_rate=config.stamp_tax_rate,
+            slippage_bps=config.slippage_bps,
+        )
         self.execution = ExecutionModel(
             ExecutionConfig(
                 commission_rate=config.commission_rate,

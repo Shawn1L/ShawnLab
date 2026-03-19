@@ -66,3 +66,31 @@ def test_merge_existing_disables_chunk_writer(monkeypatch):
 
     assert captured["chunk_size"] == 20
     assert captured["run_chunk"] is None
+
+
+def test_min_history_defaults_to_one(monkeypatch):
+    module = _load_build_factors_module()
+    captured = {}
+
+    monkeypatch.setattr(module, "get_calendar", lambda start, end: [pd.Timestamp("2025-01-02")])
+    monkeypatch.setattr(module, "_write_factor_catalog", lambda out_dir, factor_names: Path(out_dir) / "_catalog.json")
+
+    def _fake_build_factors_for_date(**kwargs):
+        captured["min_history"] = kwargs["min_history"]
+        return pd.DataFrame({"trade_date": [pd.Timestamp("2025-01-02")], "ts_code": ["a"], "ret_120": [0.1]})
+
+    monkeypatch.setattr(module, "build_factors_for_date", _fake_build_factors_for_date)
+
+    argv = [
+        "build_factors.py",
+        "--date",
+        "2025-01-02",
+        "--factors",
+        "ret_120",
+        "--out-dir",
+        "artifacts/test_build_factors_script",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    module.main()
+    assert captured["min_history"] == 1

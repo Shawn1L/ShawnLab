@@ -12,6 +12,9 @@ from qfrf.backtest.events import FillEvent, OrderEvent
 class Portfolio:
     initial_cash: float
     lot_size: int = 1
+    commission_rate: float = 0.0
+    stamp_tax_rate: float = 0.0
+    slippage_bps: float = 0.0
     account: Account = field(init=False)
     positions: dict[str, int] = field(default_factory=dict)
     trade_records: list[dict[str, object]] = field(default_factory=list)
@@ -21,6 +24,18 @@ class Portfolio:
     def __post_init__(self) -> None:
         self.account = Account(cash=float(self.initial_cash))
         self.lot_size = max(1, int(self.lot_size))
+        self.commission_rate = max(0.0, float(self.commission_rate))
+        self.stamp_tax_rate = max(0.0, float(self.stamp_tax_rate))
+        self.slippage_bps = max(0.0, float(self.slippage_bps))
+
+    def _buy_unit_cash(self, px: float) -> float:
+        fill_px = float(px) * (1.0 + self.slippage_bps / 10000.0)
+        return fill_px * (1.0 + self.commission_rate)
+
+    def _sell_unit_cash(self, px: float) -> float:
+        fill_px = float(px) * (1.0 - self.slippage_bps / 10000.0)
+        fee_rate = self.commission_rate + self.stamp_tax_rate
+        return fill_px * (1.0 - fee_rate)
 
     @staticmethod
     def _price_map(snapshot: pd.DataFrame, price_col: str) -> dict[str, float]:
@@ -61,7 +76,8 @@ class Portfolio:
         current_codes = set(self.positions.keys())
         target_codes = {c for c, w in target_weights.items() if float(w) > 0}
         union_codes = sorted(current_codes | target_codes)
-        orders: list[OrderEvent] = []
+        sell_orders: list[OrderEvent] = []
+        buy_candidates: list[tuple[str, int, float]] = []
         for code in union_codes:
             px = float(open_map.get(code, 0.0))
             tradable = int(trade_status_map.get(code, 0.0)) == 1 and px > 0
@@ -79,7 +95,31 @@ class Portfolio:
             if side == "sell":
                 adj_qty = min(adj_qty, current_qty)
             if adj_qty > 0:
-                orders.append(OrderEvent(trade_date=trade_date, ts_code=code, side=side, quantity=adj_qty))
+                if side == "sell":
+                    sell_orders.append(OrderEvent(trade_date=trade_date, ts_code=code, side=side, quantity=adj_qty))
+                else:
+                    buy_candidates.append((code, adj_qty, px))
+
+        orders: list[OrderEvent] = []
+        available_cash = float(self.account.cash)
+        for order in sell_orders:
+            px = float(open_map.get(order.ts_code, 0.0))
+            if px <= 0:
+                continue
+            orders.append(order)
+            available_cash += float(order.quantity) * self._sell_unit_cash(px)
+
+        for code, desired_qty, px in buy_candidates:
+            unit_cash = self._buy_unit_cash(px)
+            if unit_cash <= 0:
+                continue
+            affordable = int(available_cash / unit_cash)
+            affordable = (affordable // self.lot_size) * self.lot_size
+            qty = min(desired_qty, affordable)
+            if qty <= 0:
+                continue
+            orders.append(OrderEvent(trade_date=trade_date, ts_code=code, side="buy", quantity=qty))
+            available_cash -= float(qty) * unit_cash
         return orders
 
     def apply_fills(self, fills: list[FillEvent]) -> None:
