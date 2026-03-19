@@ -73,6 +73,10 @@ def evaluate_factor(
         "end": end,
         "n_quantiles": int(n_quantiles),
         "min_samples_per_day": int(min_samples_per_day),
+        "factor_nan_policy": str(factor_nan_policy),
+        "label_nan_policy": str(label_nan_policy),
+        "winsorize_method": (None if winsorize_method is None else str(winsorize_method)),
+        "standardize": bool(standardize),
     }
     summary.update(ic_summary)
     # Keep explicit alias for downstream readability.

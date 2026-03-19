@@ -80,6 +80,10 @@ def test_evaluate_factor_end_to_end():
     assert result.summary["ic_valid_days"] == 2
     assert result.summary["coverage_days"] == 2
     assert "mean_ic" in result.summary
+    assert result.summary["factor_nan_policy"] == "cross_section_median"
+    assert result.summary["label_nan_policy"] == "drop"
+    assert result.summary["winsorize_method"] is None
+    assert result.summary["standardize"] is False
     assert len(result.daily_ic) == 2
     assert not result.daily_quantile_returns.empty
     assert not result.daily_spread.empty

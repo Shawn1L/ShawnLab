@@ -188,6 +188,23 @@
   - 当前 `pytest --collect-only -q` 收集到 `55` 个用例
   - 其中回测测试位于 `tests/backtest/`
 
+### 10) 因子研究 Panel（Phase 1）
+
+脚本：
+
+- `streamlit run scripts/research_panel.py`
+
+能力：
+
+- 自动扫描并识别 `artifacts` 下的 research / research_batch / coverage / backtest 产物
+- 生成与读取 `artifacts/panel/factor_result_index.json`
+- 索引包含冻结 schema（`schema_name=qfrf.factor_result_index`，`schema_version=1`）并兼容迁移旧格式
+- 索引默认路径随 `Artifacts Root` 变化（`<artifacts_root>/panel/factor_result_index.json`）
+- 总览默认展示每组参数的最新成功版本，并支持查看历史版本
+- 支持 `?result_id=...` 深链接直达详情（包含历史版本）
+- 详情页回测关联采用同 `factor_name + start_date + end_date` 的严格匹配，避免混入不兼容上下文
+- 可从总览进入基础详情并查看原始产物路径
+
 ## 关键工程约束（当前）
 
 - 因子与标签分区路径固定：`date=YYYY-MM-DD/part-00000.parquet`
