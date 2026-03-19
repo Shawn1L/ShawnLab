@@ -20,6 +20,7 @@
 - 因子窗口语义：早期日期保留样本，长窗口因子在历史不足时写 `NaN`，不再因最长 lookback 导致整日 `Universe empty`。
 - 研究数据入口：已提供统一 `NaN` 处理函数 `prepare_research_dataset(...)`。
 - 覆盖率报告：已提供 `scripts/audit/factor_nan_coverage_report.py`，用于统计每个因子的首次可用日与稳定可用日。
+- 回测脚本：已提供 `scripts/run_factor_topk_backtest.py`，支持基于 `data/processed` + `data/factors` 的 TopK 因子回测。
 - 人工验收脚本：已归类到 `scripts/audit/`。
 - 测试规模：`pytest --collect-only -q` 当前收集到 `51` 个用例。
 
@@ -121,13 +122,42 @@
 - `load_daily(symbols, start, end, fields=None)`
 - `load_adj_factor(symbols, start, end)`
 
-### 7) 质量与测试
+### 7) 回测引擎
+
+脚本：
+
+- `python scripts/run_factor_topk_backtest.py ...`
+
+能力：
+
+- 回测模块实现于 `src/qfrf/backtest/`
+- 当前提供：
+  - `BacktestDataFeed`
+  - `BacktestEngine`
+  - `TopKFactorStrategy`
+  - `Portfolio`
+  - `ExecutionModel`
+  - `PortfolioConstraints`
+  - `build_equity_curve / summarize_performance`
+- 输入：
+  - `data/processed`
+  - `data/factors`
+  - 可选 benchmark csv
+- 当前支持：
+  - `TopK` 选股
+  - `daily/weekly` 调仓
+  - 手续费、印花税、滑点
+  - 最大持仓权重约束
+  - 输出 `summary.json`、`equity_curve.parquet`、`trades.parquet`、`positions.parquet`
+
+### 8) 质量与测试
 
 - 数据质量报告：
   - `python scripts/data_quality_report.py --processed_dir data/processed --out artifacts/reports/data_quality.md`
 - 测试：
   - `pytest -q`
   - 当前 `pytest --collect-only -q` 收集到 `51` 个用例
+  - 其中回测测试位于 `tests/backtest/`
 
 ## 关键工程约束（当前）
 
@@ -227,29 +257,35 @@ python scripts/audit/factor_nan_coverage_report.py --start 2018-01-03 --end 2026
   - `export_processed_from_mysql.py`
   - `api.py`
   - `schema.py`
-- `src/qfrf/factors/`
-  - `registry.py` / `runner.py` / `panel.py` / `validators.py` / `reporting.py`
-  - `momentum.py` / `volatility.py` / `liquidity.py` / `volume.py` / `price_position.py` / `amplitude.py`
-- `src/qfrf/labels/`
-  - `builder.py`
-- `scripts/`
-  - `build_factors.py`
-  - `validate_factors_range.py`
-  - `build_labels.py`
-  - `build_adj_factor_daily.py`
+	- `src/qfrf/factors/`
+	  - `registry.py` / `runner.py` / `panel.py` / `validators.py` / `reporting.py`
+	  - `momentum.py` / `volatility.py` / `liquidity.py` / `volume.py` / `price_position.py` / `amplitude.py`
+	- `src/qfrf/labels/`
+	  - `builder.py`
+	- `src/qfrf/backtest/`
+	  - `datafeed.py` / `engine.py` / `strategy.py`
+	  - `portfolio.py` / `execution.py` / `risk.py`
+	  - `analytics.py` / `selector.py` / `signals.py` / `events.py`
+	- `scripts/`
+	  - `build_factors.py`
+	  - `validate_factors_range.py`
+	  - `build_labels.py`
+	  - `build_adj_factor_daily.py`
   - `ingest_raw_to_mysql.py`
   - `ingest_dividend_events_to_mysql.py`
-  - `export_processed_from_mysql.py`
-  - `data_quality_report.py`
-  - `merge_factors_labels_demo.py`
-  - `audit/`
-    - `audit_factor_partition_columns.py`
-    - `factor_nan_coverage_report.py`
-    - `check_factor_values_sample.py`
-    - `check_amplitude_fallback.py`
-- `tests/`
-  - `tests/factors/`
-  - `tests/labels/`
+	  - `export_processed_from_mysql.py`
+	  - `data_quality_report.py`
+	  - `merge_factors_labels_demo.py`
+	  - `run_factor_topk_backtest.py`
+	  - `audit/`
+	    - `audit_factor_partition_columns.py`
+	    - `factor_nan_coverage_report.py`
+	    - `check_factor_values_sample.py`
+	    - `check_amplitude_fallback.py`
+	- `tests/`
+	  - `tests/factors/`
+	  - `tests/labels/`
+	  - `tests/backtest/`
 
 ## 常用命令示例
 
@@ -269,6 +305,12 @@ python scripts/build_factors.py --date 2025-01-10 --factors ret_1,ret_3,ret_10,r
 
 ```powershell
 python scripts/build_labels.py --start 2025-01-01 --end 2025-03-01 --out-dir data/labels --chunk-size 20 --workers 4
+```
+
+### TopK 因子回测
+
+```powershell
+python scripts/run_factor_topk_backtest.py --start 2025-01-02 --end 2025-03-31 --factor_name ret_20 --k 50 --rebalance_freq weekly --benchmark sh.000300 --out_dir artifacts/backtest_ret20_top50
 ```
 
 ### 人工验收辅助（因子分区）
