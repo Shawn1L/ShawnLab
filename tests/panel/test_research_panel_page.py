@@ -170,6 +170,9 @@ class _FakeColumn:
     def line_chart(self, data):
         self._st.line_chart(data)
 
+    def button(self, label: str):
+        return self._st.button(label)
+
 
 class _FakeSidebar:
     def __init__(self, st: "_FakeStreamlit"):
@@ -264,6 +267,9 @@ class _FakeStreamlit:
 
     def metric(self, label: str, value):
         self.metrics.append((str(label), value))
+
+    def button(self, label: str):
+        return bool(self.widget_values.get(label, False))
 
     def selectbox(self, label: str, options, index: int = 0):
         return self._selectbox(label, options, index)
@@ -478,3 +484,53 @@ def test_page_flow_param_switch_does_not_escape_visible_scope(monkeypatch):
 
     assert fake_st.query_params["result_id"] == "visible_high"
     assert captured_loaded_ids[-1] == "visible_high"
+
+
+def test_batch_task_shortcut_blocks_when_multiple_labels_in_filtered_view(monkeypatch):
+    module = _load_module()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2024, 12, 1), date(2025, 2, 28)),
+            "发起批量评估任务（当前筛选）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+
+    module.main()
+
+    assert any("个标签" in w for w in fake_st.warnings)
+
+
+def test_batch_task_shortcut_blocks_when_multiple_quantiles_in_filtered_view(monkeypatch):
+    module = _load_module()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": ["label_fwd_5"],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "发起批量评估任务（当前筛选）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+
+    module.main()
+
+    assert any("个分组数" in w for w in fake_st.warnings)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sys
+from datetime import UTC, datetime
+import hashlib
 from pathlib import Path
 
 import pandas as pd
@@ -36,6 +38,10 @@ from qfrf.panel.overview import (  # noqa: E402
 )
 from qfrf.panel.params import available_param_options, build_missing_result_hint, find_matching_results  # noqa: E402
 from qfrf.panel.state import OVERVIEW_QUERY_KEYS, build_overview_query_params, read_overview_state_from_query  # noqa: E402
+from qfrf.panel.tasks import TaskCenter  # noqa: E402
+
+
+_TASK_CENTERS: dict[str, TaskCenter] = {}
 
 
 def _format_metric(v) -> str:
@@ -68,12 +74,215 @@ def _sync_overview_query_params(state: dict[str, object]) -> None:
             qp[k] = str(v)
 
 
+def _task_center_for_root(artifacts_root: str) -> TaskCenter:
+    key = str(Path(str(artifacts_root)).resolve())
+    center = _TASK_CENTERS.get(key)
+    if center is None:
+        center = TaskCenter(store_dir=Path(key) / "panel" / "task_center", max_concurrent=2)
+        _TASK_CENTERS[key] = center
+    return center
+
+
+def _stable_suffix(payload: dict[str, object]) -> str:
+    raw = "|".join([f"{k}={payload[k]}" for k in sorted(payload.keys())])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+
+
+def _submit_single_eval_task(
+    center: TaskCenter,
+    *,
+    factor_name: str,
+    label_name: str,
+    start_date: str,
+    end_date: str,
+    n_quantiles: int,
+    artifacts_root: str,
+    min_samples_per_day: int = 30,
+) -> tuple[dict[str, object], str | None]:
+    params = {
+        "factor_name": str(factor_name),
+        "label_name": str(label_name),
+        "start_date": str(start_date),
+        "end_date": str(end_date),
+        "n_quantiles": int(n_quantiles),
+        "min_samples_per_day": int(min_samples_per_day),
+    }
+    out_dir = (
+        Path(str(artifacts_root))
+        / "research"
+        / str(factor_name)
+        / str(label_name)
+        / f"{start_date}_{end_date}_q{int(n_quantiles)}_{_stable_suffix(params)}"
+    )
+    command = [
+        sys.executable,
+        str((REPO_ROOT / "scripts" / "evaluate_factor.py").resolve()),
+        "--start",
+        str(start_date),
+        "--end",
+        str(end_date),
+        "--factor-name",
+        str(factor_name),
+        "--label-name",
+        str(label_name),
+        "--quantiles",
+        str(int(n_quantiles)),
+        "--min-samples-per-day",
+        str(int(min_samples_per_day)),
+        "--out-dir",
+        str(out_dir),
+    ]
+    return center.submit_task(
+        task_type="single_eval",
+        params=params,
+        command=command,
+        artifact_path=str((out_dir / "summary.json").resolve()),
+    )
+
+
+def _submit_batch_eval_task(
+    center: TaskCenter,
+    *,
+    factor_names: list[str],
+    label_name: str,
+    start_date: str,
+    end_date: str,
+    n_quantiles: int,
+    artifacts_root: str,
+    min_samples_per_day: int = 30,
+) -> tuple[dict[str, object], str | None]:
+    params = {
+        "factor_names": sorted([str(x) for x in factor_names]),
+        "label_name": str(label_name),
+        "start_date": str(start_date),
+        "end_date": str(end_date),
+        "n_quantiles": int(n_quantiles),
+        "min_samples_per_day": int(min_samples_per_day),
+    }
+    suffix = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    out_dir = Path(str(artifacts_root)) / "research_batch" / f"{label_name}_{start_date}_{end_date}_{suffix}"
+    command = [
+        sys.executable,
+        str((REPO_ROOT / "scripts" / "evaluate_factor_range.py").resolve()),
+        "--start",
+        str(start_date),
+        "--end",
+        str(end_date),
+        "--factor-names",
+        ",".join(sorted([str(x) for x in factor_names])),
+        "--label-name",
+        str(label_name),
+        "--quantiles",
+        str(int(n_quantiles)),
+        "--min-samples-per-day",
+        str(int(min_samples_per_day)),
+        "--out-dir",
+        str(out_dir),
+    ]
+    return center.submit_task(
+        task_type="batch_eval",
+        params=params,
+        command=command,
+        artifact_path=str((out_dir / "factor_summary.csv").resolve()),
+    )
+
+
+def _submit_coverage_task(
+    center: TaskCenter,
+    *,
+    start_date: str,
+    end_date: str,
+    artifacts_root: str,
+) -> tuple[dict[str, object], str | None]:
+    params = {
+        "start_date": str(start_date),
+        "end_date": str(end_date),
+    }
+    out_json = Path(str(artifacts_root)) / "reports" / f"factor_nan_coverage_report_{start_date}_{end_date}.json"
+    out_csv = Path(str(artifacts_root)) / "reports" / f"factor_nan_coverage_report_{start_date}_{end_date}.csv"
+    command = [
+        sys.executable,
+        str((REPO_ROOT / "scripts" / "audit" / "factor_nan_coverage_report.py").resolve()),
+        "--start",
+        str(start_date),
+        "--end",
+        str(end_date),
+        "--out-json",
+        str(out_json),
+        "--out-csv",
+        str(out_csv),
+    ]
+    return center.submit_task(
+        task_type="coverage_report",
+        params=params,
+        command=command,
+        artifact_path=str(out_json.resolve()),
+    )
+
+
+def _render_task_center(center: TaskCenter) -> None:
+    st.subheader("任务中心")
+    ctl1, ctl2 = st.columns(2)
+    max_c = int(ctl1.number_input("并发上限", min_value=1, max_value=8, value=int(center.max_concurrent), step=1))
+    center.set_max_concurrent(max_c)
+    if ctl2.button("刷新任务状态"):
+        center.tick()
+    rows = center.list_tasks()
+    if not rows:
+        st.info("暂无任务。")
+        return
+    table = pd.DataFrame(
+        [
+            {
+                "task_id": r.get("task_id"),
+                "status": r.get("status"),
+                "type": r.get("task_type"),
+                "created_at": r.get("created_at"),
+                "started_at": r.get("started_at"),
+                "ended_at": r.get("ended_at"),
+                "retry_count": r.get("retry_count"),
+                "dedup_hits": r.get("dedup_hits"),
+                "artifact_path": r.get("artifact_path"),
+                "error": r.get("error"),
+            }
+            for r in rows
+        ]
+    )
+    st.dataframe(table, use_container_width=True, hide_index=True)
+    options = [str(r.get("task_id", "")) for r in rows if str(r.get("task_id", ""))]
+    if not options:
+        return
+    selected_task_id = st.selectbox("查看任务详情", options=options, index=0)
+    task = center.get_task(selected_task_id)
+    if not isinstance(task, dict):
+        return
+    detail_df = pd.DataFrame(
+        [{"key": k, "value": str(v)} for k, v in task.items() if k not in {"params", "command"}]
+        + [
+            {"key": "params", "value": str(task.get("params", {}))},
+            {"key": "command", "value": " ".join([str(x) for x in task.get("command", [])])},
+        ]
+    )
+    st.dataframe(detail_df, use_container_width=True, hide_index=True)
+    st.markdown("**最近日志**")
+    st.code(center.read_task_log(selected_task_id, max_lines=120) or "(empty)")
+    if st.button("重试该任务"):
+        retried = center.retry_task(selected_task_id)
+        if isinstance(retried, dict):
+            st.info(f"已创建重试任务: {retried.get('task_id')}")
+            center.tick()
+        else:
+            st.warning("重试失败：未找到任务。")
+
+
 def main() -> None:
     st.set_page_config(page_title="Factor Research Panel", layout="wide")
-    st.title("Factor Research Panel (Phase 3A)")
+    st.title("Factor Research Panel (Phase 4)")
 
     artifacts_root = st.sidebar.text_input("Artifacts Root", value="artifacts")
     refresh = st.sidebar.button("Refresh Index")
+    task_center = _task_center_for_root(artifacts_root)
+    task_center.tick()
     index = load_factor_result_index(artifacts_root=artifacts_root, refresh=refresh)
 
     stats = index.get("stats", {})
@@ -85,6 +294,10 @@ def main() -> None:
         f"backtests={stats.get('backtest_count', 0)} | "
         f"index_generated_at={index.get('generated_at_utc', '')}"
     )
+    page = st.selectbox("页面", options=["总览与详情", "任务中心"], index=0)
+    if page == "任务中心":
+        _render_task_center(task_center)
+        return
 
     latest = latest_factor_results(index)
     all_rows = index.get("factor_results", [])
@@ -181,6 +394,58 @@ def main() -> None:
         min_valid_days=min_valid_days,
         low_coverage_mode=low_coverage_mode,
     )
+    st.markdown("**任务快捷入口**")
+    quick_col1, quick_col2 = st.columns(2)
+    batch_start = date_start or str(base_df["start_date"].dropna().astype(str).min())
+    batch_end = date_end or str(base_df["end_date"].dropna().astype(str).max())
+    batch_factors = sorted({str(x) for x in table["factor_name"].dropna().astype(str).tolist()}) if not table.empty else []
+    batch_labels = sorted({str(x) for x in table["label_name"].dropna().astype(str).tolist()}) if not table.empty else []
+    batch_quantiles = (
+        sorted({int(x) for x in pd.to_numeric(table["n_quantiles"], errors="coerce").dropna().astype(int).tolist()})
+        if not table.empty
+        else []
+    )
+    if quick_col1.button("发起批量评估任务（当前筛选）"):
+        if table.empty or not batch_factors:
+            st.warning("当前筛选下无可用因子，无法创建批量评估任务。")
+        elif len(batch_labels) != 1:
+            st.warning(f"当前筛选包含 {len(batch_labels)} 个标签，请先筛选到单一标签后再发起批量任务。")
+        elif len(batch_quantiles) != 1:
+            st.warning(f"当前筛选包含 {len(batch_quantiles)} 个分组数，请先筛选到单一分组数后再发起批量任务。")
+        else:
+            task, reused = _submit_batch_eval_task(
+                task_center,
+                factor_names=batch_factors,
+                label_name=batch_labels[0],
+                start_date=str(batch_start),
+                end_date=str(batch_end),
+                n_quantiles=int(batch_quantiles[0]),
+                artifacts_root=artifacts_root,
+            )
+            if reused == "running":
+                st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
+            elif reused == "success":
+                st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+            else:
+                st.info(f"已创建批量评估任务: {task.get('task_id')}")
+            task_center.tick()
+    if quick_col2.button("发起 Coverage 任务（当前区间）"):
+        if not batch_start or not batch_end:
+            st.warning("当前区间无效，无法创建 coverage 任务。")
+        else:
+            task, reused = _submit_coverage_task(
+                task_center,
+                start_date=str(batch_start),
+                end_date=str(batch_end),
+                artifacts_root=artifacts_root,
+            )
+            if reused == "running":
+                st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
+            elif reused == "success":
+                st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+            else:
+                st.info(f"已创建 coverage 任务: {task.get('task_id')}")
+            task_center.tick()
 
     def _gray_low_coverage(row: pd.Series) -> list[str]:
         if bool(row.get("low_coverage", False)) and low_coverage_mode == "gray":
@@ -337,12 +602,50 @@ def main() -> None:
                     n_quantiles=chosen_nq,
                 )
             )
+            if st.button("创建评估任务（当前参数）"):
+                task, reused = _submit_single_eval_task(
+                    task_center,
+                    factor_name=chosen_factor,
+                    label_name=chosen_label,
+                    start_date=chosen_start,
+                    end_date=chosen_end,
+                    n_quantiles=int(chosen_nq),
+                    artifacts_root=artifacts_root,
+                )
+                if reused == "running":
+                    st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
+                elif reused == "success":
+                    st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+                else:
+                    st.info(f"已创建评估任务: {task.get('task_id')}")
+                task_center.tick()
         else:
             current_id = str(selected.get("result_id", ""))
             selected = next((r for r in matched if str(r.get("result_id", "")) == current_id), matched[0])
             selected_result_id = str(selected.get("result_id", selected_result_id))
             if str(st.query_params.get("result_id", "")) != str(selected_result_id):
                 st.query_params["result_id"] = str(selected_result_id)
+
+    if st.button("发起单因子评估（当前详情参数）"):
+        task, reused = _submit_single_eval_task(
+            task_center,
+            factor_name=str(selected.get("factor_name", "")),
+            label_name=str(selected.get("label_name", "")),
+            start_date=str(selected.get("start_date", "")),
+            end_date=str(selected.get("end_date", "")),
+            n_quantiles=int(selected.get("n_quantiles", 0) or 10),
+            artifacts_root=artifacts_root,
+            min_samples_per_day=int(selected.get("summary_metrics", {}).get("min_samples_per_day", 30) or 30)
+            if isinstance(selected.get("summary_metrics", {}), dict)
+            else 30,
+        )
+        if reused == "running":
+            st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
+        elif reused == "success":
+            st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+        else:
+            st.info(f"已创建评估任务: {task.get('task_id')}")
+        task_center.tick()
 
     cols = st.columns(4)
     cols[0].metric("Factor", str(selected.get("factor_name", "")))
