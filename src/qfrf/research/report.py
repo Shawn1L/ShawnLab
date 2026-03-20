@@ -67,6 +67,8 @@ def write_evaluation_artifacts(
     result.daily_quantile_returns.to_parquet(root / "daily_quantile_returns.parquet", index=False)
     result.daily_spread.to_parquet(root / "daily_spread.parquet", index=False)
     result.factor_distribution.to_parquet(root / "factor_distribution.parquet", index=False)
+    if result.daily_load_stats is not None and not result.daily_load_stats.empty:
+        result.daily_load_stats.to_parquet(root / "daily_load_stats.parquet", index=False)
     report_md = render_report_markdown(
         factor_name=result.factor_name,
         label_name=result.label_name,

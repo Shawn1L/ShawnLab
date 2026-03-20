@@ -26,6 +26,7 @@ def load_detail_artifacts(record: dict[str, Any]) -> dict[str, pd.DataFrame]:
     daily_quantile_returns = _safe_read_parquet(str(paths.get("daily_quantile_returns_parquet", "")))
     daily_spread = _safe_read_parquet(str(paths.get("daily_spread_parquet", "")))
     factor_distribution = _safe_read_parquet(str(paths.get("factor_distribution_parquet", "")))
+    daily_load_stats = _safe_read_parquet(str(paths.get("daily_load_stats_parquet", "")))
 
     if not daily_ic.empty and "trade_date" in daily_ic.columns:
         daily_ic = daily_ic.copy()
@@ -52,12 +53,18 @@ def load_detail_artifacts(record: dict[str, Any]) -> dict[str, pd.DataFrame]:
         factor_distribution["trade_date"] = pd.to_datetime(factor_distribution["trade_date"], errors="coerce")
         factor_distribution = factor_distribution.sort_values(["trade_date", "quantile"]).reset_index(drop=True)
 
+    if not daily_load_stats.empty and "trade_date" in daily_load_stats.columns:
+        daily_load_stats = daily_load_stats.copy()
+        daily_load_stats["trade_date"] = pd.to_datetime(daily_load_stats["trade_date"], errors="coerce")
+        daily_load_stats = daily_load_stats.sort_values("trade_date").reset_index(drop=True)
+
     return {
         "daily_ic": daily_ic,
         "rolling_ic": rolling_ic,
         "daily_quantile_returns": daily_quantile_returns,
         "daily_spread": daily_spread,
         "factor_distribution": factor_distribution,
+        "daily_load_stats": daily_load_stats,
     }
 
 
@@ -127,20 +134,20 @@ def build_spread_chart_df(daily_spread: pd.DataFrame) -> pd.DataFrame:
     return out.dropna(subset=["trade_date"]).reset_index(drop=True)
 
 
-def build_coverage_timeline_df(daily_ic: pd.DataFrame) -> pd.DataFrame:
-    if daily_ic.empty or "trade_date" not in daily_ic.columns:
+def build_coverage_timeline_df(daily_load_stats: pd.DataFrame) -> pd.DataFrame:
+    if daily_load_stats.empty:
         return pd.DataFrame(columns=["trade_date", "sample_n", "coverage_ratio"])
-    out = daily_ic[["trade_date"]].copy()
-    if "n" in daily_ic.columns:
-        out["sample_n"] = pd.to_numeric(daily_ic["n"], errors="coerce")
-    else:
-        out["sample_n"] = pd.NA
-    max_n = pd.to_numeric(out["sample_n"], errors="coerce").max()
-    if pd.notna(max_n) and float(max_n) > 0:
-        out["coverage_ratio"] = pd.to_numeric(out["sample_n"], errors="coerce") / float(max_n)
-    else:
-        out["coverage_ratio"] = pd.NA
-    return out.dropna(subset=["trade_date"]).reset_index(drop=True)
+    required = {"trade_date", "factor_rows", "merged_rows"}
+    if not required.issubset(set(daily_load_stats.columns)):
+        return pd.DataFrame(columns=["trade_date", "sample_n", "coverage_ratio"])
+    out = daily_load_stats[["trade_date", "factor_rows", "merged_rows"]].copy()
+    out["factor_rows"] = pd.to_numeric(out["factor_rows"], errors="coerce")
+    out["merged_rows"] = pd.to_numeric(out["merged_rows"], errors="coerce")
+    base = out["factor_rows"].replace(0, np.nan)
+    out["sample_n"] = out["merged_rows"]
+    out["coverage_ratio"] = out["merged_rows"] / base
+    out = out.dropna(subset=["trade_date"]).reset_index(drop=True)
+    return out[["trade_date", "sample_n", "coverage_ratio"]]
 
 
 def build_factor_distribution_hist_df(factor_distribution: pd.DataFrame) -> pd.DataFrame:

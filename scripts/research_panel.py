@@ -264,7 +264,8 @@ def main() -> None:
 
     st.subheader("单结果详情")
     st.markdown("**参数切换（优先读取已有结果）**")
-    param_options = available_param_options([r for r in all_rows if isinstance(r, dict)])
+    param_scope_rows = [r for r in allowed_rows_ordered if isinstance(r, dict)]
+    param_options = available_param_options(param_scope_rows)
     default_factor = str(selected.get("factor_name", ""))
     default_label = str(selected.get("label_name", ""))
     default_nq = int(selected.get("n_quantiles", 0) or 0)
@@ -317,7 +318,7 @@ def main() -> None:
     )
     if params_changed:
         matched = find_matching_results(
-            [r for r in all_rows if isinstance(r, dict)],
+            param_scope_rows,
             factor_name=chosen_factor,
             label_name=chosen_label,
             n_quantiles=chosen_nq,
@@ -402,7 +403,7 @@ def main() -> None:
     rolling_ic_df = build_rolling_ic_chart_df(artifacts["rolling_ic"])
     quantile_df = build_quantile_returns_chart_df(artifacts["daily_quantile_returns"])
     spread_df = build_spread_chart_df(artifacts["daily_spread"])
-    coverage_df = build_coverage_timeline_df(artifacts["daily_ic"])
+    coverage_df = build_coverage_timeline_df(artifacts["daily_load_stats"])
     factor_dist_hist = build_factor_distribution_hist_df(artifacts["factor_distribution"])
     ic_hist_df = build_ic_histogram_df(artifacts["daily_ic"])
 
@@ -433,7 +434,7 @@ def main() -> None:
     chart_col5, chart_col6 = st.columns(2)
     chart_col5.markdown("**Coverage Timeline**")
     if coverage_df.empty:
-        chart_col5.info(missing_artifact_message("daily_ic.parquet"))
+        chart_col5.info(missing_artifact_message("daily_load_stats.parquet"))
     else:
         c = coverage_df[["trade_date", "coverage_ratio"]].copy()
         chart_col5.line_chart(c.set_index("trade_date"))

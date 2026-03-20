@@ -93,4 +93,5 @@ def evaluate_factor(
         daily_quantile_returns=daily_quantile_returns,
         daily_spread=daily_spread,
         factor_distribution=factor_distribution,
+        daily_load_stats=load_stats,
     )

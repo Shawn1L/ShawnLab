@@ -190,6 +190,9 @@ def _discover_factor_results(artifacts_root: Path) -> list[dict[str, Any]]:
                 "summary_json": str(summary_path.resolve()),
                 "report_md": str((base / "report.md").resolve()) if (base / "report.md").exists() else "",
                 **{k: str((base / v).resolve()) for k, v in required_files.items()},
+                "daily_load_stats_parquet": str((base / "daily_load_stats.parquet").resolve())
+                if (base / "daily_load_stats.parquet").exists()
+                else "",
             },
             "artifact_root": str(base.resolve()),
         }
@@ -292,6 +295,9 @@ def _normalize_factor_result_record(row: dict[str, Any]) -> dict[str, Any]:
         "daily_spread_parquet": str(paths.get("daily_spread_parquet", row.get("daily_spread_parquet", ""))),
         "factor_distribution_parquet": str(
             paths.get("factor_distribution_parquet", row.get("factor_distribution_parquet", ""))
+        ),
+        "daily_load_stats_parquet": str(
+            paths.get("daily_load_stats_parquet", row.get("daily_load_stats_parquet", ""))
         ),
     }
 

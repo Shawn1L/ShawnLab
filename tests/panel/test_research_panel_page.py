@@ -204,7 +204,12 @@ class _FakeStreamlit:
         return bool(self.widget_values.get(label, False))
 
     def _selectbox(self, label: str, options, index: int):
-        return self.widget_values.get(label, list(options)[index] if options else None)
+        opts = list(options)
+        default = opts[index] if opts else None
+        chosen = self.widget_values.get(label, default)
+        if chosen in opts:
+            return chosen
+        return default
 
     def _number_input(self, label: str, value):
         return self.widget_values.get(label, value)
@@ -381,6 +386,7 @@ def test_page_flow_version_switch_updates_query_and_loads_selected_version(monke
             "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
             "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
             "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
         }
 
     monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
@@ -424,6 +430,7 @@ def test_page_flow_allows_historical_deep_link_in_visible_group(monkeypatch):
             "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
             "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
             "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
         }
 
     monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
@@ -432,3 +439,42 @@ def test_page_flow_allows_historical_deep_link_in_visible_group(monkeypatch):
 
     assert fake_st.query_params["result_id"] == "visible_high_old"
     assert captured_loaded_ids[-1] == "visible_high_old"
+
+
+def test_page_flow_param_switch_does_not_escape_visible_scope(monkeypatch):
+    module = _load_module()
+    captured_loaded_ids: list[str] = []
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "Coverage阈值": 0.8,
+            "低覆盖率处理": "hide",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "参数: 因子": "ret_30",
+        },
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+
+    def _fake_load_detail(record):
+        captured_loaded_ids.append(str(record.get("result_id", "")))
+        return {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        }
+
+    monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
+    module.main()
+
+    assert fake_st.query_params["result_id"] == "visible_high"
+    assert captured_loaded_ids[-1] == "visible_high"

@@ -57,16 +57,25 @@ def test_load_detail_artifacts_and_chart_frames():
                 "factor_std": [1.0, 1.1, 1.0, 1.2],
             }
         )
+        load_stats = pd.DataFrame(
+            {
+                "trade_date": ["2025-01-02", "2025-01-03"],
+                "factor_rows": [20, 40],
+                "merged_rows": [10, 20],
+            }
+        )
         daily_path = base / "daily_ic.parquet"
         rolling_path = base / "rolling_ic.parquet"
         quantile_path = base / "daily_quantile_returns.parquet"
         spread_path = base / "daily_spread.parquet"
         factor_dist_path = base / "factor_distribution.parquet"
+        load_stats_path = base / "daily_load_stats.parquet"
         daily_ic.to_parquet(daily_path, index=False)
         rolling_ic.to_parquet(rolling_path, index=False)
         quantile.to_parquet(quantile_path, index=False)
         spread.to_parquet(spread_path, index=False)
         factor_dist.to_parquet(factor_dist_path, index=False)
+        load_stats.to_parquet(load_stats_path, index=False)
 
         record = {
             "artifact_paths": {
@@ -75,6 +84,7 @@ def test_load_detail_artifacts_and_chart_frames():
                 "daily_quantile_returns_parquet": str(quantile_path.resolve()),
                 "daily_spread_parquet": str(spread_path.resolve()),
                 "factor_distribution_parquet": str(factor_dist_path.resolve()),
+                "daily_load_stats_parquet": str(load_stats_path.resolve()),
             }
         }
         artifacts = load_detail_artifacts(record)
@@ -83,12 +93,13 @@ def test_load_detail_artifacts_and_chart_frames():
         assert not artifacts["daily_quantile_returns"].empty
         assert not artifacts["daily_spread"].empty
         assert not artifacts["factor_distribution"].empty
+        assert not artifacts["daily_load_stats"].empty
 
         daily_chart = build_daily_ic_chart_df(artifacts["daily_ic"])
         rolling_chart = build_rolling_ic_chart_df(artifacts["rolling_ic"])
         quantile_chart = build_quantile_returns_chart_df(artifacts["daily_quantile_returns"])
         spread_chart = build_spread_chart_df(artifacts["daily_spread"])
-        coverage_chart = build_coverage_timeline_df(artifacts["daily_ic"])
+        coverage_chart = build_coverage_timeline_df(artifacts["daily_load_stats"])
         factor_dist_chart = build_factor_distribution_hist_df(artifacts["factor_distribution"])
         ic_hist = build_ic_histogram_df(artifacts["daily_ic"], bins=5)
         assert list(daily_chart.columns) == ["trade_date", "ic", "rank_ic"]
@@ -96,6 +107,7 @@ def test_load_detail_artifacts_and_chart_frames():
         assert "Q1" in quantile_chart.columns and "Q2" in quantile_chart.columns
         assert list(spread_chart.columns) == ["trade_date", "spread_return"]
         assert {"trade_date", "sample_n", "coverage_ratio"}.issubset(set(coverage_chart.columns))
+        assert coverage_chart["coverage_ratio"].tolist() == [0.5, 0.5]
         assert list(factor_dist_chart.columns) == ["quantile", "n"]
         assert {"bin", "count"}.issubset(set(ic_hist.columns))
         assert len(daily_chart) == 2
