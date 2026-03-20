@@ -19,6 +19,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start", required=True, help="Backtest start date (YYYY-MM-DD).")
     parser.add_argument("--end", required=True, help="Backtest end date (YYYY-MM-DD).")
     parser.add_argument("--factor_name", required=True, help="Factor column from data/factors partitions.")
+    parser.add_argument("--label_name", default="", help="Research label context for linkage.")
+    parser.add_argument("--n_quantiles", type=int, default=0, help="Research quantile context for linkage.")
+    parser.add_argument("--preprocessing_hash", default="", help="Research preprocessing context hash for linkage.")
     parser.add_argument("--k", required=True, type=int, help="TopK count.")
     parser.add_argument("--rebalance_freq", default="daily", choices=["daily", "weekly"])
     parser.add_argument("--out_dir", required=True, help="Output directory for backtest artifacts.")
@@ -62,6 +65,11 @@ def main() -> None:
     )
     engine = BacktestEngine(datafeed=datafeed, strategy=strategy, config=config)
     summary = engine.run()
+    summary["label_name"] = str(args.label_name or "")
+    summary["n_quantiles"] = int(args.n_quantiles or 0)
+    summary["preprocessing_hash"] = str(args.preprocessing_hash or "")
+    summary_path = Path(args.out_dir) / "summary.json"
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print(f"outputs: {Path(args.out_dir).resolve()}")
 

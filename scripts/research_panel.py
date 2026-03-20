@@ -17,6 +17,12 @@ from qfrf.panel.artifact_index import (  # noqa: E402
     load_factor_result_index,
     versions_for_group,
 )
+from qfrf.panel.advanced import build_factor_correlation_matrix, build_nan_coverage_dataframe  # noqa: E402
+from qfrf.panel.backtest import (  # noqa: E402
+    build_backtest_option_label,
+    build_backtest_table,
+    build_equity_compare_wide,
+)
 from qfrf.panel.compare import (  # noqa: E402
     build_comparison_markdown,
     build_comparison_summary,
@@ -43,7 +49,28 @@ from qfrf.panel.overview import (  # noqa: E402
     build_overview_dataframe,
     filter_and_sort_overview,
 )
+from qfrf.panel.presentation import (  # noqa: E402
+    DEFAULT_FACTOR_SUMMARY_TOP_N,
+    FACTOR_COLOR_SELECTION_MAX,
+    build_factor_color_map,
+    format_dataframe_for_display,
+    format_metric_value,
+    resolve_color_scope,
+    sort_by_display_name,
+    term_with_help,
+)
+from qfrf.panel.exporting import build_single_factor_export_bundle  # noqa: E402
 from qfrf.panel.params import available_param_options, build_missing_result_hint, find_matching_results  # noqa: E402
+from qfrf.panel.session import (  # noqa: E402
+    attach_params_snapshot_to_session,
+    attach_result_to_session,
+    attach_task_to_session,
+    create_research_session,
+    filter_rows_by_tags,
+    load_factor_tags,
+    load_research_sessions,
+    upsert_factor_tags,
+)
 from qfrf.panel.state import OVERVIEW_QUERY_KEYS, build_overview_query_params, read_overview_state_from_query  # noqa: E402
 from qfrf.panel.tasks import TaskCenter  # noqa: E402
 
@@ -52,12 +79,85 @@ _TASK_CENTERS: dict[str, TaskCenter] = {}
 
 
 def _format_metric(v) -> str:
-    if v is None:
-        return ""
+    return str(format_metric_value("auto", v))
+
+
+def _render_colored_factor_bar(factor_bar: pd.DataFrame, *, y_title: str) -> None:
+    if factor_bar.empty:
+        st.info("无可用数据")
+        return
+    if hasattr(st, "altair_chart"):
+        try:
+            import altair as alt
+
+            plot_df = factor_bar.copy()
+            plot_df["__metric_value"] = pd.to_numeric(plot_df["score"], errors="coerce")
+            chart = (
+                alt.Chart(plot_df)
+                .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4)
+                .encode(
+                    x=alt.X("factor_name:N", sort="-y", title="Factor"),
+                    y=alt.Y("__metric_value:Q", title=str(y_title)),
+                    color=alt.Color(
+                        "factor_name:N",
+                        scale=alt.Scale(
+                            domain=plot_df["factor_name"].tolist(),
+                            range=plot_df["factor_color"].tolist(),
+                        ),
+                        legend=None,
+                    ),
+                    tooltip=[
+                        alt.Tooltip("factor_name:N", title="Factor"),
+                        alt.Tooltip("__metric_value:Q", title=str(y_title)),
+                    ],
+                )
+                .properties(height=280)
+            )
+            st.altair_chart(chart, use_container_width=True)
+            return
+        except Exception:
+            pass
+    if hasattr(st, "pyplot"):
+        try:
+            import matplotlib.pyplot as plt
+
+            plot_df = factor_bar.copy()
+            plot_df["score"] = pd.to_numeric(plot_df["score"], errors="coerce")
+            fig = plt.figure(figsize=(9, 3.8), dpi=120)
+            ax = fig.add_subplot(111)
+            ax.bar(
+                plot_df["factor_name"].astype(str).tolist(),
+                plot_df["score"].tolist(),
+                color=plot_df["factor_color"].astype(str).tolist() if "factor_color" in plot_df.columns else None,
+            )
+            ax.set_xlabel("Factor")
+            ax.set_ylabel(str(y_title))
+            for tick in ax.get_xticklabels():
+                tick.set_rotation(45)
+                tick.set_ha("right")
+            fig.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+            return
+        except Exception:
+            pass
+    st.caption(f"Y轴: {y_title}")
+    st.bar_chart(factor_bar.set_index("factor_name")["score"])
+
+
+def _markdown_allow_html(body: str) -> None:
     try:
-        return f"{float(v):.6f}"
-    except Exception:
-        return str(v)
+        st.markdown(body, unsafe_allow_html=True)
+    except TypeError:
+        # test doubles may not accept unsafe_allow_html
+        st.markdown(body)
+
+
+def _column_markdown_allow_html(col, body: str) -> None:
+    try:
+        col.markdown(body, unsafe_allow_html=True)
+    except TypeError:
+        col.markdown(body)
 
 
 def _query_param_result_id() -> str | None:
@@ -227,6 +327,94 @@ def _submit_coverage_task(
     )
 
 
+def _submit_topk_backtest_task(
+    center: TaskCenter,
+    *,
+    factor_name: str,
+    label_name: str,
+    start_date: str,
+    end_date: str,
+    n_quantiles: int,
+    preprocessing_hash: str,
+    artifacts_root: str,
+    k: int = 20,
+    rebalance_freq: str = "weekly",
+    ascending: bool = False,
+    initial_cash: float = 1_000_000.0,
+    min_history: int = 60,
+    commission_rate: float = 0.0003,
+    stamp_tax_rate: float = 0.001,
+    slippage_bps: float = 5.0,
+    max_position_weight: float = 0.2,
+) -> tuple[dict[str, object], str | None]:
+    params = {
+        "factor_name": str(factor_name),
+        "label_name": str(label_name),
+        "start_date": str(start_date),
+        "end_date": str(end_date),
+        "n_quantiles": int(n_quantiles),
+        "preprocessing_hash": str(preprocessing_hash),
+        "k": int(k),
+        "rebalance_freq": str(rebalance_freq),
+        "ascending": bool(ascending),
+        "initial_cash": float(initial_cash),
+        "min_history": int(min_history),
+        "commission_rate": float(commission_rate),
+        "stamp_tax_rate": float(stamp_tax_rate),
+        "slippage_bps": float(slippage_bps),
+        "max_position_weight": float(max_position_weight),
+    }
+    suffix = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    out_dir = (
+        Path(str(artifacts_root))
+        / "backtests"
+        / str(factor_name)
+        / f"{start_date}_{end_date}_k{int(k)}_{rebalance_freq}_{suffix}"
+    )
+    command = [
+        sys.executable,
+        str((REPO_ROOT / "scripts" / "run_factor_topk_backtest.py").resolve()),
+        "--start",
+        str(start_date),
+        "--end",
+        str(end_date),
+        "--factor_name",
+        str(factor_name),
+        "--label_name",
+        str(label_name),
+        "--n_quantiles",
+        str(int(n_quantiles)),
+        "--preprocessing_hash",
+        str(preprocessing_hash),
+        "--k",
+        str(int(k)),
+        "--rebalance_freq",
+        str(rebalance_freq),
+        "--out_dir",
+        str(out_dir),
+        "--initial_cash",
+        str(float(initial_cash)),
+        "--min_history",
+        str(int(min_history)),
+        "--commission_rate",
+        str(float(commission_rate)),
+        "--stamp_tax_rate",
+        str(float(stamp_tax_rate)),
+        "--slippage_bps",
+        str(float(slippage_bps)),
+        "--max_position_weight",
+        str(float(max_position_weight)),
+    ]
+    if bool(ascending):
+        command.append("--ascending")
+    return center.submit_task(
+        task_type="topk_backtest",
+        params=params,
+        command=command,
+        artifact_path=str((out_dir / "summary.json").resolve()),
+    )
+
+
 def _render_task_center(center: TaskCenter) -> None:
     st.subheader("任务中心")
     ctl1, ctl2 = st.columns(2)
@@ -284,6 +472,10 @@ def _render_task_center(center: TaskCenter) -> None:
 
 def _render_multi_factor_compare(index: dict[str, object], all_rows: list[dict[str, object]]) -> None:
     st.subheader("多因子比较")
+    _markdown_allow_html(
+        f"{term_with_help('比较说明', '因子')} / {term_with_help('分位分组', 'Quantile')} / "
+        f"{term_with_help('预处理标识', 'Preprocessing Hash')}"
+    )
     latest = latest_factor_results(index)
     if not latest:
         st.info("暂无可比较结果。")
@@ -327,6 +519,10 @@ def _render_multi_factor_compare(index: dict[str, object], all_rows: list[dict[s
     if len(selected_factors) > 6:
         st.warning("最多比较 6 个因子，已按前 6 个处理。")
         selected_factors = selected_factors[:6]
+    compare_color_map = build_factor_color_map(selected_factors)
+    if compare_color_map:
+        legend = " ".join([f"{k}:{v}" for k, v in sorted(compare_color_map.items())])
+        st.caption(f"比较颜色映射: {legend}")
     primary_factor = st.selectbox("主因子（高亮）", options=selected_factors, index=0)
 
     scope_rows = [r for r in all_rows if isinstance(r, dict) and str(r.get("factor_name", "")) in set(selected_factors)]
@@ -382,7 +578,7 @@ def _render_multi_factor_compare(index: dict[str, object], all_rows: list[dict[s
     summary_df = build_comparison_summary(selected_records)
     if "factor_name" in summary_df.columns:
         summary_df["is_primary"] = summary_df["factor_name"].astype(str) == str(primary_factor)
-    st.dataframe(summary_df, use_container_width=True, hide_index=True)
+    st.dataframe(format_dataframe_for_display(summary_df), use_container_width=True, hide_index=True)
 
     artifacts_by_id: dict[str, dict[str, pd.DataFrame]] = {}
     for rec in selected_records:
@@ -410,7 +606,7 @@ def _render_multi_factor_compare(index: dict[str, object], all_rows: list[dict[s
                 cols[idx % len(cols)].line_chart(sub.set_index("trade_date"))
 
     st.markdown("**导出**")
-    summary_csv = summary_df.to_csv(index=False).encode("utf-8-sig")
+    summary_csv = format_dataframe_for_display(summary_df).to_csv(index=False).encode("utf-8-sig")
     metric_csv = wide.to_csv(index=False).encode("utf-8-sig")
     report_md = build_comparison_markdown(records=selected_records, metric_key=metric_key, axis_mode=axis_mode).encode("utf-8")
     out1, out2, out3 = st.columns(3)
@@ -419,9 +615,86 @@ def _render_multi_factor_compare(index: dict[str, object], all_rows: list[dict[s
     out3.download_button("导出比较报告MD", data=report_md, file_name="multi_factor_compare_report.md", mime="text/markdown")
 
 
+def _render_advanced_analysis(index: dict[str, object], all_rows: list[dict[str, object]]) -> None:
+    st.subheader("高级分析")
+    _markdown_allow_html(f"**{term_with_help('NaN Coverage 专区', 'NaN Coverage')}**")
+    coverage_df = build_nan_coverage_dataframe(index)
+    if coverage_df.empty:
+        st.info("暂无 NaN coverage 报告。")
+    else:
+        st.dataframe(format_dataframe_for_display(coverage_df), use_container_width=True, hide_index=True)
+
+    _markdown_allow_html(f"**{term_with_help('因子相关性矩阵（基于 Daily IC）', '因子相关性矩阵')}**")
+    latest = [r for r in latest_factor_results(index) if isinstance(r, dict)]
+    factor_options = sorted({str(r.get("factor_name", "")) for r in latest if str(r.get("factor_name", ""))})
+    if len(factor_options) < 2:
+        st.info("可用于相关性分析的因子不足 2 个。")
+        return
+    selected_factors = st.multiselect(
+        "相关性因子（2-8）",
+        options=factor_options,
+        default=factor_options[: min(4, len(factor_options))],
+    )
+    selected_factors = [str(x) for x in selected_factors if str(x)]
+    if len(selected_factors) < 2:
+        st.info("请选择至少 2 个因子。")
+        return
+    selected_factors = selected_factors[:8]
+    scoped_rows = [
+        r for r in all_rows if isinstance(r, dict) and str(r.get("factor_name", "")) in set(selected_factors)
+    ]
+    if not scoped_rows:
+        st.info("当前选择下暂无可用结果。")
+        return
+
+    ctx_col1, ctx_col2, ctx_col3, ctx_col4 = st.columns(4)
+    label_options = sorted({str(r.get("label_name", "")) for r in scoped_rows if str(r.get("label_name", ""))})
+    selected_label = ctx_col1.selectbox("相关性上下文: 标签", options=label_options, index=0) if label_options else ""
+    label_scoped = [r for r in scoped_rows if str(r.get("label_name", "")) == str(selected_label)] if selected_label else scoped_rows
+
+    date_options = sorted({f"{r.get('start_date','')}~{r.get('end_date','')}" for r in label_scoped if str(r.get("start_date", ""))})
+    selected_date = ctx_col2.selectbox("相关性上下文: 区间", options=date_options, index=0) if date_options else ""
+    date_scoped = [
+        r for r in label_scoped if f"{r.get('start_date','')}~{r.get('end_date','')}" == str(selected_date)
+    ] if selected_date else label_scoped
+
+    quantile_options = sorted({
+        int(r.get("n_quantiles", 0) or 0)
+        for r in date_scoped
+        if int(r.get("n_quantiles", 0) or 0) > 0
+    })
+    selected_quantile = (
+        int(ctx_col3.selectbox("相关性上下文: 分组数", options=quantile_options, index=0)) if quantile_options else 0
+    )
+    quantile_scoped = [
+        r for r in date_scoped if int(r.get("n_quantiles", 0) or 0) == int(selected_quantile)
+    ] if selected_quantile > 0 else date_scoped
+
+    pre_options = sorted({str(r.get("preprocessing_hash", "")) for r in quantile_scoped})
+    selected_pre = ctx_col4.selectbox("相关性上下文: 预处理Hash", options=pre_options, index=0) if pre_options else ""
+    aligned_rows = [r for r in quantile_scoped if str(r.get("preprocessing_hash", "")) == str(selected_pre)]
+
+    by_factor: dict[str, dict[str, object]] = {}
+    for r in aligned_rows:
+        factor = str(r.get("factor_name", ""))
+        cur = by_factor.get(factor)
+        if cur is None or str(r.get("generated_at", "")) > str(cur.get("generated_at", "")):
+            by_factor[factor] = r
+    selected_records = [by_factor[f] for f in selected_factors if f in by_factor]
+    if len(selected_records) < 2:
+        st.warning("所选上下文下可比较因子不足 2 个，请调整上下文筛选。")
+        return
+    artifacts_by_id = {str(r.get("result_id", "")): load_detail_artifacts(r) for r in selected_records}
+    corr = build_factor_correlation_matrix(records=selected_records, artifacts_by_id=artifacts_by_id)
+    if corr.empty:
+        st.info("相关性矩阵暂无可用数据。")
+        return
+    st.dataframe(corr, use_container_width=True)
+
+
 def main() -> None:
     st.set_page_config(page_title="Factor Research Panel", layout="wide")
-    st.title("Factor Research Panel (Phase 4)")
+    st.title("Factor Research Panel (Phase 7)")
 
     artifacts_root = st.sidebar.text_input("Artifacts Root", value="artifacts")
     refresh = st.sidebar.button("Refresh Index")
@@ -438,12 +711,18 @@ def main() -> None:
         f"backtests={stats.get('backtest_count', 0)} | "
         f"index_generated_at={index.get('generated_at_utc', '')}"
     )
-    page = st.selectbox("页面", options=["总览与详情", "多因子比较", "任务中心"], index=0)
+    page = st.selectbox("页面", options=["总览与详情", "多因子比较", "高级分析", "任务中心"], index=0)
     if page == "多因子比较":
         rows = index.get("factor_results", [])
         if not isinstance(rows, list):
             rows = []
         _render_multi_factor_compare(index, [r for r in rows if isinstance(r, dict)])
+        return
+    if page == "高级分析":
+        rows = index.get("factor_results", [])
+        if not isinstance(rows, list):
+            rows = []
+        _render_advanced_analysis(index, [r for r in rows if isinstance(r, dict)])
         return
     if page == "任务中心":
         _render_task_center(task_center)
@@ -456,6 +735,10 @@ def main() -> None:
     base_df = build_overview_dataframe(latest)
 
     st.subheader("总览")
+    _markdown_allow_html(
+        f"{term_with_help('因子', '因子')} / {term_with_help('标签', '标签')} / "
+        f"{term_with_help('分组数', '分组数')} / {term_with_help('Coverage', 'Coverage')}"
+    )
     if base_df.empty:
         st.info("未发现可用 factor_result。")
         return
@@ -532,6 +815,12 @@ def main() -> None:
         }
     )
 
+    tag_store_dir = Path(str(artifacts_root)) / "panel"
+    factor_tags_map = load_factor_tags(store_dir=tag_store_dir)
+    all_known_tags = sorted({t for tags in factor_tags_map.values() for t in tags})
+    tag_col = st.columns(1)[0]
+    selected_required_tags = tag_col.multiselect("因子标签筛选", options=all_known_tags, default=[])
+
     table = filter_and_sort_overview(
         base_df,
         sort_by=sort_by,
@@ -544,6 +833,22 @@ def main() -> None:
         min_valid_days=min_valid_days,
         low_coverage_mode=low_coverage_mode,
     )
+    if selected_required_tags:
+        filtered_rows = filter_rows_by_tags(
+            [r for r in latest if isinstance(r, dict)],
+            required_tags=[str(x) for x in selected_required_tags],
+            tags_map=factor_tags_map,
+        )
+        filtered_ids = {str(r.get("result_id", "")) for r in filtered_rows}
+        table = table[table["result_id"].astype(str).isin(filtered_ids)].reset_index(drop=True)
+    displayed_factors = sorted({str(x) for x in table["factor_name"].dropna().astype(str).tolist()}) if not table.empty else []
+    _color_scope, color_warn = resolve_color_scope(
+        selected_factors=[str(x) for x in selected_factors],
+        displayed_factors=displayed_factors,
+        max_size=int(FACTOR_COLOR_SELECTION_MAX),
+    )
+    if color_warn:
+        st.warning(color_warn)
     st.markdown("**任务快捷入口**")
     quick_col1, quick_col2 = st.columns(2)
     batch_start = date_start or str(base_df["start_date"].dropna().astype(str).min())
@@ -615,20 +920,27 @@ def main() -> None:
         st.warning("当前筛选条件下无结果。")
         return
 
-    chart_col1, chart_col2 = st.columns(2)
-    factor_bar, scatter = build_overview_chart_data(table, sort_by=sort_by)
-    chart_col1.markdown("**Top 因子摘要**")
-    if factor_bar.empty:
-        chart_col1.info("无可用数据")
-    else:
-        chart_col1.bar_chart(factor_bar.set_index("factor_name")["score"])
-    chart_col2.markdown("**覆盖率 vs IC_IR**")
-    if scatter.empty:
-        chart_col2.info("无可用数据")
-    else:
-        chart_col2.scatter_chart(scatter, x="avg_daily_coverage", y="ic_ir")
+    y_title = sort_by_display_name(str(sort_by))
+    _markdown_allow_html(
+        f"**Top 因子摘要（Top {int(DEFAULT_FACTOR_SUMMARY_TOP_N)}）** "
+        f"<span style='color:#666;'>Y轴: {y_title}</span>"
+    )
+    factor_bar = build_overview_chart_data(table, sort_by=sort_by, top_n=int(DEFAULT_FACTOR_SUMMARY_TOP_N))
+    bar_factors = [str(x) for x in factor_bar.get("factor_name", pd.Series(dtype=str)).astype(str).tolist()]
+    factor_color_map = build_factor_color_map(bar_factors)
+    if factor_color_map:
+        legend_items = "".join(
+            [
+                f"<span style='display:inline-block;margin-right:12px;'>"
+                f"<span style='display:inline-block;width:10px;height:10px;background:{c};border-radius:50%;margin-right:4px;'></span>{f}"
+                f"</span>"
+                for f, c in sorted(factor_color_map.items())
+            ]
+        )
+        _markdown_allow_html(f"**因子颜色映射**: {legend_items}")
+    _render_colored_factor_bar(factor_bar, y_title=y_title)
 
-    display_df = export_df.copy()
+    display_df = format_dataframe_for_display(export_df.copy())
     st.dataframe(display_df.style.apply(_gray_low_coverage, axis=1), use_container_width=True, hide_index=True)
     st.subheader("详情入口")
 
@@ -842,14 +1154,214 @@ def main() -> None:
 
     m = selected.get("summary_metrics", {})
 
-    st.markdown("**核心摘要卡片**")
+    _markdown_allow_html(f"**{term_with_help('核心摘要卡片', 'IC IR')}**")
     cols2 = st.columns(6)
-    cols2[0].metric("IC IR", _format_metric(m.get("ic_ir")))
-    cols2[1].metric("Mean IC", _format_metric(m.get("mean_ic")))
-    cols2[2].metric("Spread IR", _format_metric(m.get("spread_ir")))
-    cols2[3].metric("Avg Coverage", _format_metric(m.get("avg_daily_coverage")))
-    cols2[4].metric("Coverage Days", _format_metric(m.get("coverage_days")))
-    cols2[5].metric("Valid Days", _format_metric(m.get("valid_days")))
+    cols2[0].metric("IC IR", format_metric_value("ic_ir", m.get("ic_ir")))
+    cols2[1].metric("Mean IC", format_metric_value("mean_ic", m.get("mean_ic")))
+    cols2[2].metric("Spread IR", format_metric_value("spread_ir", m.get("spread_ir")))
+    cols2[3].metric("Avg Coverage", format_metric_value("avg_daily_coverage", m.get("avg_daily_coverage")))
+    cols2[4].metric("Coverage Days", format_metric_value("coverage_days", m.get("coverage_days")))
+    cols2[5].metric("Valid Days", format_metric_value("valid_days", m.get("valid_days")))
+
+    st.markdown("**详情导出（PNG/PDF/Markdown）**")
+    export_bundle = build_single_factor_export_bundle(selected)
+    export_cols = st.columns(3)
+    factor_label = str(selected.get("factor_name", "factor"))
+    rid_label = str(selected.get("result_id", "result"))
+    safe_name = f"{factor_label}_{rid_label}"
+    export_cols[0].download_button(
+        "导出详情 PNG",
+        data=export_bundle["png"],
+        file_name=f"{safe_name}.png",
+        mime="image/png",
+    )
+    export_cols[1].download_button(
+        "导出详情 PDF",
+        data=export_bundle["pdf"],
+        file_name=f"{safe_name}.pdf",
+        mime="application/pdf",
+    )
+    export_cols[2].download_button(
+        "导出详情 Markdown",
+        data=export_bundle["markdown"],
+        file_name=f"{safe_name}.md",
+        mime="text/markdown",
+    )
+
+    st.markdown("**Research Session**")
+    session_store_dir = Path(str(artifacts_root)) / "panel"
+    sessions = load_research_sessions(store_dir=session_store_dir)
+    detail_params_snapshot = {
+        "factor_name": str(selected.get("factor_name", "")),
+        "label_name": str(selected.get("label_name", "")),
+        "start_date": str(selected.get("start_date", "")),
+        "end_date": str(selected.get("end_date", "")),
+        "n_quantiles": int(selected.get("n_quantiles", 0) or 0),
+        "preprocessing_hash": str(selected.get("preprocessing_hash", "")),
+    }
+    if st.button("创建 Session 并加入当前结果"):
+        created = create_research_session(
+            store_dir=session_store_dir,
+            name=f"{selected.get('factor_name', 'factor')}_{datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}",
+            description="created_from_detail",
+        )
+        created_id = str(created.get("session_id", ""))
+        sessions = attach_result_to_session(store_dir=session_store_dir, session_id=created_id, result=selected)
+        sessions = attach_params_snapshot_to_session(
+            store_dir=session_store_dir,
+            session_id=created_id,
+            params=detail_params_snapshot,
+            source="detail_page",
+            linked_result_id=str(selected.get("result_id", "")),
+        )
+        st.info(f"已创建 session: {created.get('name')} ({created.get('session_id')})")
+    if sessions:
+        session_options = [f"{s.get('name','')} | {s.get('session_id','')}" for s in sessions]
+        chosen_session_label = st.selectbox("选择已有 Session", options=session_options, index=0)
+        chosen_session_id = chosen_session_label.split("|")[-1].strip()
+        if st.button("加入选中 Session"):
+            sessions = attach_result_to_session(store_dir=session_store_dir, session_id=chosen_session_id, result=selected)
+            st.info(f"已加入 session: {chosen_session_id}")
+        if st.button("将当前参数快照加入 Session"):
+            sessions = attach_params_snapshot_to_session(
+                store_dir=session_store_dir,
+                session_id=chosen_session_id,
+                params=detail_params_snapshot,
+                source="detail_page",
+                linked_result_id=str(selected.get("result_id", "")),
+            )
+            st.info(f"已写入参数快照: {chosen_session_id}")
+
+        task_rows = task_center.list_tasks()
+        task_labels = [
+            f"{str(t.get('created_at',''))} | {str(t.get('task_type',''))} | {str(t.get('status',''))} | {str(t.get('task_id',''))}"
+            for t in task_rows
+            if str(t.get("task_id", ""))
+        ]
+        if task_labels:
+            chosen_task_label = st.selectbox("选择任务加入 Session", options=task_labels, index=0)
+            chosen_task_id = chosen_task_label.split("|")[-1].strip()
+            selected_task = next((t for t in task_rows if str(t.get("task_id", "")) == chosen_task_id), None)
+            if st.button("将选中任务加入 Session") and isinstance(selected_task, dict):
+                sessions = attach_task_to_session(store_dir=session_store_dir, session_id=chosen_session_id, task=selected_task)
+                st.info(f"已加入任务: {chosen_task_id}")
+        session_df = pd.DataFrame(
+            [
+                {
+                    "session_id": s.get("session_id"),
+                    "name": s.get("name"),
+                    "result_count": len(s.get("result_ids", [])),
+                    "task_count": len(s.get("task_ids", [])),
+                    "params_count": len(s.get("params_snapshots", [])),
+                    "updated_at_utc": s.get("updated_at_utc"),
+                }
+                for s in sessions
+            ]
+        )
+        st.dataframe(session_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("暂无 session。")
+
+    st.markdown("**因子标签体系（轻量）**")
+    tag_presets = [
+        "momentum",
+        "reversal",
+        "quality",
+        "value",
+        "volatility",
+        "liquidity",
+        "size",
+        "growth",
+    ]
+    factor_name = str(selected.get("factor_name", ""))
+    current_tags = factor_tags_map.get(factor_name, [])
+    tag_options = sorted({str(x) for x in tag_presets + current_tags if str(x)})
+    chosen_tags = st.multiselect("当前因子标签", options=tag_options, default=current_tags)
+    if st.button("保存当前因子标签"):
+        factor_tags_map = upsert_factor_tags(store_dir=tag_store_dir, factor_name=factor_name, tags=[str(x) for x in chosen_tags])
+        st.info(f"已保存标签: {factor_name} -> {','.join(factor_tags_map.get(factor_name, []))}")
+
+    _markdown_allow_html(f"**{term_with_help('TopK 回测联动（默认模板）', '回测联动')}**")
+    bt_col1, bt_col2, bt_col3, bt_col4 = st.columns(4)
+    bt_k = int(bt_col1.number_input("回测参数: TopK", min_value=1, value=20, step=1))
+    bt_rebalance = bt_col2.selectbox("回测参数: 调仓频率", options=["weekly", "daily"], index=0)
+    bt_max_weight = float(bt_col3.number_input("回测参数: 单仓上限", min_value=0.01, max_value=1.0, value=0.2, step=0.01))
+    bt_mode = bt_col4.selectbox(
+        "回测参数: 排序方向",
+        options=["desc(高分优先)", "asc(低分优先)"],
+        index=0,
+    )
+    bt_ascending = bt_mode.startswith("asc")
+    if st.button("发起 TopK 回测（当前详情）"):
+        task, reused = _submit_topk_backtest_task(
+            task_center,
+            factor_name=str(selected.get("factor_name", "")),
+            label_name=str(selected.get("label_name", "")),
+            start_date=str(selected.get("start_date", "")),
+            end_date=str(selected.get("end_date", "")),
+            n_quantiles=int(selected.get("n_quantiles", 0) or 0),
+            preprocessing_hash=str(selected.get("preprocessing_hash", "")),
+            artifacts_root=artifacts_root,
+            k=int(bt_k),
+            rebalance_freq=str(bt_rebalance),
+            ascending=bool(bt_ascending),
+            max_position_weight=float(bt_max_weight),
+        )
+        if reused == "running":
+            st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
+        elif reused == "success":
+            st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+        else:
+            st.info(f"已创建 TopK 回测任务: {task.get('task_id')}")
+        task_center.tick()
+
+    linked_backtests = selected.get("linked_backtests", [])
+    if not isinstance(linked_backtests, list):
+        linked_backtests = []
+    st.markdown("**当前因子已关联回测**")
+    linked_df = build_backtest_table([bt for bt in linked_backtests if isinstance(bt, dict)])
+    if linked_df.empty:
+        st.info("当前因子/区间暂无已关联回测。")
+    else:
+        st.dataframe(format_dataframe_for_display(linked_df), use_container_width=True, hide_index=True)
+
+    st.markdown("**多回测比较（因子内/跨因子）**")
+    all_backtests = index.get("backtests", [])
+    if not isinstance(all_backtests, list):
+        all_backtests = []
+    factor_bt_options = sorted({str(bt.get("factor_name", "")) for bt in all_backtests if str(bt.get("factor_name", ""))})
+    default_bt_factors = [str(selected.get("factor_name", ""))] if str(selected.get("factor_name", "")) in factor_bt_options else []
+    cmp_col1, cmp_col2 = st.columns(2)
+    cmp_factors = cmp_col1.multiselect("比较回测: 因子", options=factor_bt_options, default=default_bt_factors)
+    cmp_scope = cmp_col2.selectbox("比较回测: 区间范围", options=["仅当前研究区间", "全部区间"], index=0)
+    bt_candidates: list[dict[str, object]] = []
+    for bt in all_backtests:
+        if not isinstance(bt, dict):
+            continue
+        if cmp_factors and str(bt.get("factor_name", "")) not in set(str(x) for x in cmp_factors):
+            continue
+        if cmp_scope == "仅当前研究区间":
+            if str(bt.get("start", "")) != str(selected.get("start_date", "")):
+                continue
+            if str(bt.get("end", "")) != str(selected.get("end_date", "")):
+                continue
+        bt_candidates.append(bt)
+    bt_candidates.sort(key=lambda x: str(x.get("generated_at", "")), reverse=True)
+    option_map = {build_backtest_option_label(bt): bt for bt in bt_candidates}
+    option_labels = list(option_map.keys())
+    default_bt_labels = option_labels[: min(3, len(option_labels))]
+    selected_bt_labels = st.multiselect("选择回测结果用于比较", options=option_labels, default=default_bt_labels)
+    chosen_backtests = [option_map[x] for x in selected_bt_labels if x in option_map]
+    if len(chosen_backtests) < 2:
+        st.info("请选择至少 2 条回测结果进行比较。")
+    else:
+        bt_compare_table = build_backtest_table(chosen_backtests)
+        st.dataframe(format_dataframe_for_display(bt_compare_table), use_container_width=True, hide_index=True)
+        bt_wide = build_equity_compare_wide(chosen_backtests, max_points=1200)
+        if bt_wide.empty or len(bt_wide.columns) <= 1:
+            st.info("所选回测缺少 equity_curve 数据。")
+        else:
+            st.line_chart(bt_wide.set_index("trade_date"))
 
     artifacts = load_detail_artifacts(selected)
     daily_ic_df = build_daily_ic_chart_df(artifacts["daily_ic"])
@@ -861,19 +1373,19 @@ def main() -> None:
     ic_hist_df = build_ic_histogram_df(artifacts["daily_ic"])
 
     chart_col1, chart_col2 = st.columns(2)
-    chart_col1.markdown("**Daily IC / Rank IC**")
+    _column_markdown_allow_html(chart_col1, f"**{term_with_help('Daily IC / Rank IC', 'IC')}**")
     if daily_ic_df.empty:
         chart_col1.info(missing_artifact_message("daily_ic.parquet"))
     else:
         chart_col1.line_chart(daily_ic_df.set_index("trade_date"))
-    chart_col2.markdown("**Rolling IC**")
+    _column_markdown_allow_html(chart_col2, f"**{term_with_help('Rolling IC', 'Rolling IC')}**")
     if rolling_ic_df.empty:
         chart_col2.info(missing_artifact_message("rolling_ic.parquet"))
     else:
         chart_col2.line_chart(rolling_ic_df.set_index("trade_date"))
 
     chart_col3, chart_col4 = st.columns(2)
-    chart_col3.markdown("**Quantile Returns**")
+    _column_markdown_allow_html(chart_col3, f"**{term_with_help('Quantile Returns', 'Quantile Returns')}**")
     if quantile_df.empty:
         chart_col3.info(missing_artifact_message("daily_quantile_returns.parquet"))
     else:
@@ -885,7 +1397,7 @@ def main() -> None:
         chart_col4.line_chart(spread_df.set_index("trade_date"))
 
     chart_col5, chart_col6 = st.columns(2)
-    chart_col5.markdown("**Coverage Timeline**")
+    _column_markdown_allow_html(chart_col5, f"**{term_with_help('Coverage Timeline', 'Coverage')}**")
     if coverage_df.empty:
         chart_col5.info(missing_artifact_message("daily_load_stats.parquet"))
     else:

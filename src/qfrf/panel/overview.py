@@ -4,6 +4,8 @@ from typing import Any
 
 import pandas as pd
 
+from qfrf.panel.presentation import DEFAULT_FACTOR_SUMMARY_TOP_N, factor_color
+
 SORTABLE_METRICS = [
     "ic_ir",
     "mean_ic",
@@ -92,26 +94,26 @@ def filter_and_sort_overview(
     return out
 
 
-def build_overview_chart_data(df: pd.DataFrame, *, sort_by: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+def build_overview_chart_data(
+    df: pd.DataFrame,
+    *,
+    sort_by: str,
+    top_n: int = DEFAULT_FACTOR_SUMMARY_TOP_N,
+) -> pd.DataFrame:
     if df.empty:
-        return pd.DataFrame(columns=["factor_name", "score"]), pd.DataFrame(columns=["avg_daily_coverage", "ic_ir"])
+        return pd.DataFrame(columns=["factor_name", "score", "factor_color"])
 
     key = sort_by if sort_by in SORTABLE_METRICS else "ic_ir"
     chart_base = df.copy()
     chart_base[key] = pd.to_numeric(chart_base[key], errors="coerce")
+    n = max(1, int(top_n))
     factor_bar = (
         chart_base.groupby("factor_name", dropna=True)[key]
         .mean()
         .sort_values(ascending=False)
-        .head(12)
+        .head(n)
         .rename("score")
         .reset_index()
     )
-
-    scatter = chart_base.copy()
-    scatter["avg_daily_coverage"] = pd.to_numeric(scatter["avg_daily_coverage"], errors="coerce")
-    scatter["ic_ir"] = pd.to_numeric(scatter["ic_ir"], errors="coerce")
-    scatter = scatter[["result_id", "factor_name", "label_name", "avg_daily_coverage", "ic_ir"]].dropna(
-        subset=["avg_daily_coverage", "ic_ir"]
-    )
-    return factor_bar, scatter
+    factor_bar["factor_color"] = factor_bar["factor_name"].map(lambda x: factor_color(str(x)))
+    return factor_bar

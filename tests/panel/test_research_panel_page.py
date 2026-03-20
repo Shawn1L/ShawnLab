@@ -331,8 +331,11 @@ def test_page_flow_filters_overview_and_updates_query_params(monkeypatch):
     assert fake_st.query_params["result_id"] == "visible_high"
     assert any(label == "Factor" and value == "ret_20" for label, value in fake_st.metrics)
     assert fake_st.downloads[0]["file_name"] == "factor_overview_filtered.csv"
+    csv_text = fake_st.downloads[0]["data"].decode("utf-8-sig")
+    assert "%" not in csv_text
+    assert "0.9" in csv_text
     assert len(fake_st.bar_charts) == 1
-    assert len(fake_st.scatter_charts) == 1
+    assert len(fake_st.scatter_charts) == 0
 
 
 def test_page_flow_does_not_allow_hidden_query_result(monkeypatch):
@@ -603,3 +606,385 @@ def test_compare_page_primary_factor_highlight_in_unified_chart(monkeypatch):
     assert len(fake_st.line_charts) >= 1
     first_chart = fake_st.line_charts[0]
     assert "★ ret_20" in list(first_chart.columns)
+
+
+def test_detail_page_can_submit_topk_backtest_task(monkeypatch):
+    module = _load_module()
+    captured: dict[str, Any] = {}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "发起 TopK 回测（当前详情）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+
+    def _fake_submit(center, **kwargs):
+        captured.update(kwargs)
+        return {"task_id": "bt_task_1"}, None
+
+    monkeypatch.setattr(module, "_submit_topk_backtest_task", _fake_submit)
+
+    def _fake_load_detail(record):
+        return {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        }
+
+    monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
+    module.main()
+
+    assert captured["factor_name"] == "ret_20"
+    assert captured["start_date"] == "2025-01-01"
+    assert captured["end_date"] == "2025-01-31"
+    assert captured["k"] == 20
+
+
+def test_submit_topk_backtest_task_command_contains_research_context():
+    module = _load_module()
+    captured: dict[str, Any] = {}
+
+    class _FakeCenter:
+        def submit_task(self, **kwargs):
+            captured.update(kwargs)
+            return {"task_id": "x"}, None
+
+    module._submit_topk_backtest_task(  # type: ignore[attr-defined]
+        _FakeCenter(),
+        factor_name="ret_20",
+        label_name="label_fwd_5",
+        start_date="2025-01-01",
+        end_date="2025-01-31",
+        n_quantiles=10,
+        preprocessing_hash="hash123",
+        artifacts_root="artifacts",
+        k=20,
+        rebalance_freq="weekly",
+    )
+    cmd = [str(x) for x in captured["command"]]
+    joined = " ".join(cmd)
+    assert "--label_name label_fwd_5" in joined
+    assert "--n_quantiles 10" in joined
+    assert "--preprocessing_hash hash123" in joined
+
+
+def test_advanced_page_correlation_uses_aligned_context(monkeypatch):
+    module = _load_module()
+    loaded_ids: list[str] = []
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "高级分析",
+            "相关性因子（2-8）": ["ret_10", "ret_20"],
+            "相关性上下文: 标签": "label_fwd_5",
+            "相关性上下文: 区间": "2025-01-01~2025-01-31",
+            "相关性上下文: 分组数": 10,
+            "相关性上下文: 预处理Hash": "h1",
+        }
+    )
+
+    payload = {
+        "generated_at_utc": "2026-03-20T00:00:00Z",
+        "stats": {"factor_result_count": 3, "batch_summary_count": 0, "coverage_report_count": 0, "backtest_count": 0},
+        "coverage_reports": [],
+        "factor_results": [
+            {
+                "result_id": "ret10_ctx_a_new",
+                "factor_name": "ret_10",
+                "label_name": "label_fwd_5",
+                "start_date": "2025-01-01",
+                "end_date": "2025-01-31",
+                "n_quantiles": 10,
+                "preprocessing_hash": "h1",
+                "generated_at": "2026-03-20T10:00:00Z",
+                "summary_metrics": {},
+            },
+            {
+                "result_id": "ret20_ctx_b_new",
+                "factor_name": "ret_20",
+                "label_name": "label_fwd_10",
+                "start_date": "2025-02-01",
+                "end_date": "2025-02-28",
+                "n_quantiles": 5,
+                "preprocessing_hash": "h2",
+                "generated_at": "2026-03-20T10:00:00Z",
+                "summary_metrics": {},
+            },
+            {
+                "result_id": "ret20_ctx_a_old",
+                "factor_name": "ret_20",
+                "label_name": "label_fwd_5",
+                "start_date": "2025-01-01",
+                "end_date": "2025-01-31",
+                "n_quantiles": 10,
+                "preprocessing_hash": "h1",
+                "generated_at": "2026-03-19T10:00:00Z",
+                "summary_metrics": {},
+            },
+        ],
+    }
+
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda index: index["factor_results"])
+
+    def _fake_load_detail(record):
+        loaded_ids.append(str(record.get("result_id", "")))
+        return {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02", "2025-01-03"], "ic": [0.1, 0.2]}),
+            "rolling_ic": pd.DataFrame(),
+            "daily_quantile_returns": pd.DataFrame(),
+            "daily_spread": pd.DataFrame(),
+            "factor_distribution": pd.DataFrame(),
+            "daily_load_stats": pd.DataFrame(),
+        }
+
+    monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
+    module.main()
+    assert "ret10_ctx_a_new" in loaded_ids
+    assert "ret20_ctx_a_old" in loaded_ids
+    assert "ret20_ctx_b_new" not in loaded_ids
+
+
+def test_save_tags_keeps_existing_custom_tags(monkeypatch):
+    module = _load_module()
+    captured: dict[str, Any] = {}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "保存当前因子标签": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(module, "load_factor_tags", lambda **kwargs: {"ret_20": ["custom_alpha", "momentum"]})
+
+    def _fake_upsert(**kwargs):
+        captured["factor_name"] = kwargs["factor_name"]
+        captured["tags"] = list(kwargs["tags"])
+        return {"ret_20": list(kwargs["tags"])}
+
+    monkeypatch.setattr(module, "upsert_factor_tags", _fake_upsert)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+
+    module.main()
+    assert captured["factor_name"] == "ret_20"
+    assert "custom_alpha" in captured["tags"]
+
+
+def test_session_create_attaches_result_and_params_snapshot(monkeypatch):
+    module = _load_module()
+    called: dict[str, Any] = {}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "创建 Session 并加入当前结果": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(module, "load_research_sessions", lambda **kwargs: [])
+
+    monkeypatch.setattr(
+        module,
+        "create_research_session",
+        lambda **kwargs: {"session_id": "s1", "name": "s1"},
+    )
+
+    def _fake_attach_result(**kwargs):
+        called["attach_result_session_id"] = kwargs["session_id"]
+        called["attach_result_id"] = kwargs["result"].get("result_id")
+        return []
+
+    def _fake_attach_params(**kwargs):
+        called["attach_params_session_id"] = kwargs["session_id"]
+        called["attach_params_source"] = kwargs["source"]
+        called["attach_params_linked_result_id"] = kwargs["linked_result_id"]
+        called["attach_params_factor_name"] = kwargs["params"].get("factor_name")
+        return []
+
+    monkeypatch.setattr(module, "attach_result_to_session", _fake_attach_result)
+    monkeypatch.setattr(module, "attach_params_snapshot_to_session", _fake_attach_params)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+
+    module.main()
+    assert called["attach_result_session_id"] == "s1"
+    assert called["attach_result_id"] == "visible_high"
+    assert called["attach_params_session_id"] == "s1"
+    assert called["attach_params_source"] == "detail_page"
+    assert called["attach_params_linked_result_id"] == "visible_high"
+    assert called["attach_params_factor_name"] == "ret_20"
+
+
+def test_overview_factor_color_scope_warns_when_selected_too_many(monkeypatch):
+    module = _load_module()
+    rows = []
+    for i in range(12):
+        rows.append(
+            {
+                "result_id": f"r{i}",
+                "group_key": f"g{i}",
+                "factor_name": f"ret_{i}",
+                "label_name": "label_fwd_5",
+                "start_date": "2025-01-01",
+                "end_date": "2025-01-31",
+                "n_quantiles": 10,
+                "generated_at": f"2026-03-19T1{i%10}:00:00Z",
+                "summary_metrics": {
+                    "ic_ir": 0.1 + i * 0.01,
+                    "mean_ic": 0.01,
+                    "spread_ir": 0.01,
+                    "monotonicity_score": 0.5,
+                    "avg_daily_coverage": 0.9,
+                    "coverage_days": 20,
+                    "valid_days": 18,
+                },
+                "artifact_paths": {"summary_json": f"/tmp/r{i}/summary.json"},
+                "artifact_root": f"/tmp/r{i}",
+                "is_latest": True,
+                "version_rank": 1,
+            }
+        )
+    payload = {
+        "generated_at_utc": "2026-03-19T12:00:00Z",
+        "stats": {"factor_result_count": len(rows), "batch_summary_count": 0, "coverage_report_count": 0, "backtest_count": 0},
+        "factor_results": rows,
+    }
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [f"ret_{i}" for i in range(12)],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    assert any("最多支持 10 个颜色映射" in w for w in fake_st.warnings)
+
+
+def test_overview_color_legend_follows_actual_top_bar_factors(monkeypatch):
+    module = _load_module()
+    captured_markdowns: list[str] = []
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
+        }
+    )
+    payload = _index_payload()
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(
+        module,
+        "build_overview_chart_data",
+        lambda *args, **kwargs: pd.DataFrame(
+            {
+                "factor_name": ["ret_20", "ret_10"],
+                "score": [0.5, 0.2],
+                "factor_color": ["#111111", "#222222"],
+            }
+        ),
+    )
+    monkeypatch.setattr(module, "_markdown_allow_html", lambda body: captured_markdowns.append(str(body)))
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    legend = next((x for x in captured_markdowns if "因子颜色映射" in x), "")
+    assert "ret_20" in legend and "ret_10" in legend
+    assert "ret_30" not in legend

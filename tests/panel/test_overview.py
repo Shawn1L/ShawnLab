@@ -83,9 +83,8 @@ def test_low_coverage_only_mode():
 def test_build_overview_chart_data():
     df = build_overview_dataframe(_rows())
     filtered = filter_and_sort_overview(df, sort_by="ic_ir")
-    factor_bar, scatter = build_overview_chart_data(filtered, sort_by="ic_ir")
+    factor_bar = build_overview_chart_data(filtered, sort_by="ic_ir")
     assert not factor_bar.empty
     assert "factor_name" in factor_bar.columns
     assert "score" in factor_bar.columns
-    assert not scatter.empty
-    assert {"avg_daily_coverage", "ic_ir"}.issubset(set(scatter.columns))
+    assert "factor_color" in factor_bar.columns

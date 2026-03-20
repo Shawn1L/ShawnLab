@@ -96,8 +96,11 @@ def test_build_index_discovers_artifacts_and_marks_latest():
         backtest_dir = root / "artifacts" / "backtest_ret20_top50"
         backtest_summary = {
             "factor_name": "ret_20",
+            "label_name": "label_fwd_5",
             "start": "2025-01-01",
             "end": "2025-01-10",
+            "n_quantiles": 10,
+            "preprocessing_hash": "1f93daeb3d39",
             "k": 50,
             "rebalance_freq": "daily",
             "total_return": 0.1,
@@ -109,7 +112,7 @@ def test_build_index_discovers_artifacts_and_marks_latest():
         _touch(backtest_dir / "positions.parquet", "x")
         mismatched_backtest_dir = root / "artifacts" / "backtest_ret20_mismatch"
         mismatched_summary = dict(backtest_summary)
-        mismatched_summary["end"] = "2025-02-01"
+        mismatched_summary["label_name"] = "label_fwd_10"
         _touch(mismatched_backtest_dir / "summary.json", json.dumps(mismatched_summary, ensure_ascii=False))
 
         index_path = root / "artifacts" / "panel" / "factor_result_index.json"

@@ -95,8 +95,11 @@ def _discover_backtests(artifacts_root: Path) -> list[dict[str, Any]]:
         out.append(
             {
                 "factor_name": str(payload.get("factor_name", "")),
+                "label_name": str(payload.get("label_name", "")),
                 "start": str(payload.get("start", "")),
                 "end": str(payload.get("end", "")),
+                "n_quantiles": int(payload.get("n_quantiles", 0) or 0),
+                "preprocessing_hash": str(payload.get("preprocessing_hash", "")),
                 "k": payload.get("k"),
                 "rebalance_freq": payload.get("rebalance_freq"),
                 "summary_path": str(summary_path.resolve()),
@@ -223,23 +226,31 @@ def _mark_latest_versions(records: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def _attach_backtests(records: list[dict[str, Any]], backtests: list[dict[str, Any]]) -> None:
-    by_factor_range: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    by_context: dict[tuple[str, str, str, str, int, str], list[dict[str, Any]]] = {}
     for bt in backtests:
-        key = (
-            str(bt.get("factor_name", "")),
-            str(bt.get("start", "")),
-            str(bt.get("end", "")),
-        )
-        by_factor_range.setdefault(key, []).append(bt)
-    for bt_list in by_factor_range.values():
+        factor_name = str(bt.get("factor_name", ""))
+        label_name = str(bt.get("label_name", ""))
+        start = str(bt.get("start", ""))
+        end = str(bt.get("end", ""))
+        n_quantiles = int(bt.get("n_quantiles", 0) or 0)
+        pre_hash = str(bt.get("preprocessing_hash", ""))
+        # Strict context matching only; legacy context-less backtests are not auto-linked.
+        if not factor_name or not label_name or not start or not end or n_quantiles <= 0 or not pre_hash:
+            continue
+        key = (factor_name, label_name, start, end, n_quantiles, pre_hash)
+        by_context.setdefault(key, []).append(bt)
+    for bt_list in by_context.values():
         bt_list.sort(key=lambda x: str(x.get("generated_at", "")), reverse=True)
     for r in records:
         key = (
             str(r["factor_name"]),
+            str(r.get("label_name", "")),
             str(r.get("start_date", "")),
             str(r.get("end_date", "")),
+            int(r.get("n_quantiles", 0) or 0),
+            str(r.get("preprocessing_hash", "")),
         )
-        r["linked_backtests"] = by_factor_range.get(key, [])
+        r["linked_backtests"] = by_context.get(key, [])
 
 
 def _normalize_factor_result_record(row: dict[str, Any]) -> dict[str, Any]:

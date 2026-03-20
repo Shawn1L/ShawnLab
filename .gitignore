@@ -35,3 +35,4 @@ artifacts/
 pytest-cache-files-*/
 
 /tmp/
+/docs/
