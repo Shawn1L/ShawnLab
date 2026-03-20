@@ -173,6 +173,9 @@ class _FakeColumn:
     def button(self, label: str):
         return self._st.button(label)
 
+    def download_button(self, label: str, data: bytes, file_name: str, mime: str):
+        return self._st.download_button(label=label, data=data, file_name=file_name, mime=mime)
+
 
 class _FakeSidebar:
     def __init__(self, st: "_FakeStreamlit"):
@@ -273,6 +276,9 @@ class _FakeStreamlit:
 
     def selectbox(self, label: str, options, index: int = 0):
         return self._selectbox(label, options, index)
+
+    def multiselect(self, label: str, options, default=None):
+        return self._multiselect(label, default)
 
     def bar_chart(self, data):
         self.bar_charts.append(data)
@@ -534,3 +540,66 @@ def test_batch_task_shortcut_blocks_when_multiple_quantiles_in_filtered_view(mon
     module.main()
 
     assert any("个分组数" in w for w in fake_st.warnings)
+
+
+def test_compare_page_default_factors_follow_summary_metrics_ic_ir(monkeypatch):
+    module = _load_module()
+    loaded_factors: list[str] = []
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "多因子比较",
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+
+    def _fake_load_detail(record):
+        loaded_factors.append(str(record.get("factor_name", "")))
+        return {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame(),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame(),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        }
+
+    monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
+    module.main()
+
+    # _index_payload summary_metrics.ic_ir: ret_30(0.9) > ret_20(0.5) > ret_10(0.2)
+    assert loaded_factors[:3] == ["ret_30", "ret_20", "ret_10"]
+
+
+def test_compare_page_primary_factor_highlight_in_unified_chart(monkeypatch):
+    module = _load_module()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "多因子比较",
+            "主因子（高亮）": "ret_20",
+            "比较因子（2-6）": ["ret_10", "ret_20", "ret_30"],
+            "Y轴模式": "统一Y轴",
+            "比较指标": "rolling_mean_ic",
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+
+    def _fake_load_detail(record):
+        return {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02", "2025-01-03"], "rolling_mean_ic": [0.1, 0.2]}),
+            "daily_quantile_returns": pd.DataFrame(),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame(),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        }
+
+    monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
+    module.main()
+
+    assert len(fake_st.line_charts) >= 1
+    first_chart = fake_st.line_charts[0]
+    assert "★ ret_20" in list(first_chart.columns)

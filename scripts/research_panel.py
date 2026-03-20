@@ -17,6 +17,13 @@ from qfrf.panel.artifact_index import (  # noqa: E402
     load_factor_result_index,
     versions_for_group,
 )
+from qfrf.panel.compare import (  # noqa: E402
+    build_comparison_markdown,
+    build_comparison_summary,
+    build_metric_wide_dataframe,
+    build_record_label,
+    filter_compare_candidates,
+)
 from qfrf.panel.detail import (  # noqa: E402
     build_daily_ic_chart_df,
     build_detail_context,
@@ -275,6 +282,143 @@ def _render_task_center(center: TaskCenter) -> None:
             st.warning("重试失败：未找到任务。")
 
 
+def _render_multi_factor_compare(index: dict[str, object], all_rows: list[dict[str, object]]) -> None:
+    st.subheader("多因子比较")
+    latest = latest_factor_results(index)
+    if not latest:
+        st.info("暂无可比较结果。")
+        return
+    latest_df = pd.DataFrame(latest)
+    if latest_df.empty or "factor_name" not in latest_df.columns:
+        st.info("暂无可比较结果。")
+        return
+    factor_options = sorted({str(x) for x in latest_df["factor_name"].dropna().astype(str).tolist()})
+    if len(factor_options) < 2:
+        st.warning("可比较因子少于 2 个。")
+        return
+    factor_best_ic_ir: dict[str, float] = {}
+    for r in latest:
+        if not isinstance(r, dict):
+            continue
+        factor = str(r.get("factor_name", ""))
+        if not factor:
+            continue
+        metrics = r.get("summary_metrics", {})
+        if not isinstance(metrics, dict):
+            metrics = {}
+        score = pd.to_numeric(metrics.get("ic_ir"), errors="coerce")
+        if pd.isna(score):
+            continue
+        cur = factor_best_ic_ir.get(factor)
+        if cur is None or float(score) > float(cur):
+            factor_best_ic_ir[factor] = float(score)
+    default_factors = [
+        x[0]
+        for x in sorted(factor_best_ic_ir.items(), key=lambda kv: kv[1], reverse=True)
+        if str(x[0]) in set(factor_options)
+    ][:4]
+    if len(default_factors) < 2:
+        default_factors = factor_options[: min(4, len(factor_options))]
+    selected_factors = st.multiselect("比较因子（2-6）", options=factor_options, default=default_factors)
+    selected_factors = [str(x) for x in selected_factors if str(x)]
+    if len(selected_factors) < 2:
+        st.warning("请至少选择 2 个因子。")
+        return
+    if len(selected_factors) > 6:
+        st.warning("最多比较 6 个因子，已按前 6 个处理。")
+        selected_factors = selected_factors[:6]
+    primary_factor = st.selectbox("主因子（高亮）", options=selected_factors, index=0)
+
+    scope_rows = [r for r in all_rows if isinstance(r, dict) and str(r.get("factor_name", "")) in set(selected_factors)]
+    label_options = sorted({str(r.get("label_name", "")) for r in scope_rows if str(r.get("label_name", ""))})
+    quantile_options = sorted({int(r.get("n_quantiles", 0) or 0) for r in scope_rows if int(r.get("n_quantiles", 0) or 0) > 0})
+    date_range_options = sorted({f"{r.get('start_date','')}~{r.get('end_date','')}" for r in scope_rows if str(r.get("start_date", ""))})
+    preprocessing_options = sorted({str(r.get("preprocessing_hash", "")) for r in scope_rows if str(r.get("preprocessing_hash", ""))})
+    f1, f2, f3, f4 = st.columns(4)
+    filter_labels = f1.multiselect("标签过滤", options=label_options, default=[])
+    filter_quantiles = f2.multiselect("分组数过滤", options=quantile_options, default=[])
+    filter_dates = f3.multiselect("区间过滤", options=date_range_options, default=[])
+    filter_pre = f4.multiselect("预处理Hash过滤", options=preprocessing_options, default=[])
+
+    metric_col1, metric_col2 = st.columns(2)
+    metric_key = metric_col1.selectbox(
+        "比较指标",
+        options=["rolling_mean_ic", "spread_return", "coverage_ratio"],
+        index=0,
+        format_func=lambda x: {
+            "rolling_mean_ic": "Rolling IC",
+            "spread_return": "Spread Return",
+            "coverage_ratio": "Coverage Ratio",
+        }[x],
+    )
+    axis_mode = metric_col2.selectbox("Y轴模式", options=["统一Y轴", "独立Y轴"], index=0)
+
+    candidates = filter_compare_candidates(
+        [r for r in all_rows if isinstance(r, dict)],
+        factor_names=selected_factors,
+        label_names=[str(x) for x in filter_labels],
+        quantiles=[int(x) for x in filter_quantiles],
+        date_ranges=[str(x) for x in filter_dates],
+        preprocessing_hashes=[str(x) for x in filter_pre],
+    )
+
+    selected_records: list[dict[str, object]] = []
+    st.markdown("**结果选择**")
+    for factor in selected_factors:
+        options = candidates.get(str(factor), [])
+        if not options:
+            st.warning(f"{factor}: 当前过滤条件下无可选结果。")
+            continue
+        label_map = {build_record_label(r): str(r.get("result_id", "")) for r in options if str(r.get("result_id", ""))}
+        labels = list(label_map.keys())
+        chosen_label = st.selectbox(f"{factor} 选择版本", options=labels, index=0)
+        chosen_id = label_map.get(chosen_label, "")
+        rec = next((r for r in options if str(r.get("result_id", "")) == str(chosen_id)), options[0])
+        selected_records.append(rec)
+    if len(selected_records) < 2:
+        st.warning("有效比较结果不足 2 条，请调整筛选。")
+        return
+
+    summary_df = build_comparison_summary(selected_records)
+    if "factor_name" in summary_df.columns:
+        summary_df["is_primary"] = summary_df["factor_name"].astype(str) == str(primary_factor)
+    st.dataframe(summary_df, use_container_width=True, hide_index=True)
+
+    artifacts_by_id: dict[str, dict[str, pd.DataFrame]] = {}
+    for rec in selected_records:
+        rid = str(rec.get("result_id", ""))
+        artifacts_by_id[rid] = load_detail_artifacts(rec)
+    wide = build_metric_wide_dataframe(selected_records, artifacts_by_id, metric_key=metric_key)
+    st.markdown("**比较图表**")
+    if wide.empty or len(wide.columns) <= 1:
+        st.info("当前指标无可绘制数据。")
+    else:
+        if str(primary_factor) in set(wide.columns):
+            wide = wide.rename(columns={str(primary_factor): f"★ {primary_factor}"})
+        if axis_mode == "统一Y轴":
+            st.line_chart(wide.set_index("trade_date"))
+        else:
+            series_cols = [c for c in wide.columns if c != "trade_date"]
+            cols = st.columns(min(3, max(1, len(series_cols))))
+            for idx, c in enumerate(series_cols):
+                sub = wide[["trade_date", c]].dropna(subset=["trade_date"])
+                if sub.empty:
+                    continue
+                is_primary_series = str(c) in {str(primary_factor), f"★ {primary_factor}"}
+                title = f"★ {c}" if is_primary_series and not str(c).startswith("★ ") else str(c)
+                cols[idx % len(cols)].markdown(f"**{title}**")
+                cols[idx % len(cols)].line_chart(sub.set_index("trade_date"))
+
+    st.markdown("**导出**")
+    summary_csv = summary_df.to_csv(index=False).encode("utf-8-sig")
+    metric_csv = wide.to_csv(index=False).encode("utf-8-sig")
+    report_md = build_comparison_markdown(records=selected_records, metric_key=metric_key, axis_mode=axis_mode).encode("utf-8")
+    out1, out2, out3 = st.columns(3)
+    out1.download_button("导出比较摘要CSV", data=summary_csv, file_name="multi_factor_compare_summary.csv", mime="text/csv")
+    out2.download_button("导出序列CSV", data=metric_csv, file_name="multi_factor_compare_series.csv", mime="text/csv")
+    out3.download_button("导出比较报告MD", data=report_md, file_name="multi_factor_compare_report.md", mime="text/markdown")
+
+
 def main() -> None:
     st.set_page_config(page_title="Factor Research Panel", layout="wide")
     st.title("Factor Research Panel (Phase 4)")
@@ -294,7 +438,13 @@ def main() -> None:
         f"backtests={stats.get('backtest_count', 0)} | "
         f"index_generated_at={index.get('generated_at_utc', '')}"
     )
-    page = st.selectbox("页面", options=["总览与详情", "任务中心"], index=0)
+    page = st.selectbox("页面", options=["总览与详情", "多因子比较", "任务中心"], index=0)
+    if page == "多因子比较":
+        rows = index.get("factor_results", [])
+        if not isinstance(rows, list):
+            rows = []
+        _render_multi_factor_compare(index, [r for r in rows if isinstance(r, dict)])
+        return
     if page == "任务中心":
         _render_task_center(task_center)
         return

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -82,7 +83,19 @@ class TaskCenter:
         payload = {"updated_at_utc": self._now_iso(), "tasks": self._records}
         tmp = self.store_dir / f"{self.index_path.stem}.{uuid.uuid4().hex}.tmp"
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.index_path)
+        last_exc: Exception | None = None
+        for _ in range(5):
+            try:
+                tmp.replace(self.index_path)
+                return
+            except PermissionError as exc:
+                last_exc = exc
+                time.sleep(0.02)
+            except FileNotFoundError as exc:
+                last_exc = exc
+                time.sleep(0.01)
+        if last_exc is not None:
+            raise last_exc
 
     def set_max_concurrent(self, value: int) -> None:
         self.max_concurrent = max(1, int(value))
