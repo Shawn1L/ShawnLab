@@ -201,8 +201,14 @@
 - 索引包含冻结 schema（`schema_name=qfrf.factor_result_index`，`schema_version=1`）并兼容迁移旧格式
 - 索引默认路径随 `Artifacts Root` 变化（`<artifacts_root>/panel/factor_result_index.json`）
 - 总览默认展示每组参数的最新成功版本，并支持查看历史版本
+- 总览支持按 `ic_ir / mean_ic / spread_ir / monotonicity_score / avg_daily_coverage` 排序
+- 总览支持按因子、标签、分组数、时间区间、最小有效天数筛选，并支持低覆盖率灰显/过滤
+- 总览新增图表优先摘要区（Top 因子条形图 + 覆盖率/IC_IR 散点图）
+- 支持导出当前筛选结果为 CSV
+- 总览筛选状态持久化到 URL query 参数（可刷新、可分享链接）
 - 支持 `?result_id=...` 深链接直达详情（包含历史版本）
 - 详情页回测关联采用同 `factor_name + start_date + end_date` 的严格匹配，避免混入不兼容上下文
+- 单因子详情已支持版本切换，并展示 `daily IC/rank IC` 与 `rolling IC` 曲线
 - 可从总览进入基础详情并查看原始产物路径
 
 ## 关键工程约束（当前）

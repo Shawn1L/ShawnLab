@@ -14,6 +14,7 @@ def resolve_selected_result_id(
 
     selected: str | None = None
     qid = str(query_result_id or "").strip()
+    # Allow deep-link selection to historical versions only within caller-provided scope (`all_rows`).
     if qid and qid in all_ids:
         selected = qid
     elif latest_ids:
@@ -23,4 +24,3 @@ def resolve_selected_result_id(
     if selected and selected not in options:
         options.insert(0, selected)
     return selected, options
-

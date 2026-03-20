@@ -15,8 +15,21 @@ from qfrf.panel.artifact_index import (  # noqa: E402
     load_factor_result_index,
     versions_for_group,
 )
+from qfrf.panel.detail import (  # noqa: E402
+    build_daily_ic_chart_df,
+    build_detail_context,
+    build_rolling_ic_chart_df,
+    load_detail_artifacts,
+    missing_artifact_message,
+)
 from qfrf.panel.navigation import resolve_selected_result_id  # noqa: E402
-from qfrf.panel.overview import SORTABLE_METRICS, build_overview_dataframe, filter_and_sort_overview  # noqa: E402
+from qfrf.panel.overview import (  # noqa: E402
+    SORTABLE_METRICS,
+    build_overview_chart_data,
+    build_overview_dataframe,
+    filter_and_sort_overview,
+)
+from qfrf.panel.state import OVERVIEW_QUERY_KEYS, build_overview_query_params, read_overview_state_from_query  # noqa: E402
 
 
 def _format_metric(v) -> str:
@@ -38,9 +51,20 @@ def _query_param_result_id() -> str | None:
     return str(v)
 
 
+def _sync_overview_query_params(state: dict[str, object]) -> None:
+    desired = build_overview_query_params(state)
+    qp = st.query_params
+    for k in OVERVIEW_QUERY_KEYS:
+        if k in qp and k not in desired:
+            del qp[k]
+    for k, v in desired.items():
+        if str(qp.get(k, "")) != str(v):
+            qp[k] = str(v)
+
+
 def main() -> None:
     st.set_page_config(page_title="Factor Research Panel", layout="wide")
-    st.title("Factor Research Panel (Phase 1)")
+    st.title("Factor Research Panel (Phase 3A)")
 
     artifacts_root = st.sidebar.text_input("Artifacts Root", value="artifacts")
     refresh = st.sidebar.button("Refresh Index")
@@ -67,16 +91,29 @@ def main() -> None:
         st.info("未发现可用 factor_result。")
         return
 
+    query_state = read_overview_state_from_query(st.query_params)
+    sort_by_default = query_state["sort_by"] if query_state["sort_by"] in SORTABLE_METRICS else "ic_ir"
+    mode_options = ["gray", "hide", "only_low"]
+    mode_default = query_state["low_coverage_mode"] if query_state["low_coverage_mode"] in mode_options else "gray"
+
     filter_col1, filter_col2, filter_col3, filter_col4 = st.columns(4)
-    sort_by = filter_col1.selectbox("排序指标", options=SORTABLE_METRICS, index=0)
+    sort_by = filter_col1.selectbox("排序指标", options=SORTABLE_METRICS, index=SORTABLE_METRICS.index(sort_by_default))
     low_coverage_mode = filter_col2.selectbox(
         "低覆盖率处理",
-        options=["gray", "hide", "only_low"],
+        options=mode_options,
         format_func=lambda x: {"gray": "灰显", "hide": "过滤掉", "only_low": "仅低覆盖"}[x],
-        index=0,
+        index=mode_options.index(mode_default),
     )
-    min_coverage = filter_col3.number_input("Coverage阈值", min_value=0.0, max_value=1.0, value=0.8, step=0.05)
-    min_valid_days = int(filter_col4.number_input("最小有效天数", min_value=0, value=0, step=1))
+    min_coverage = filter_col3.number_input(
+        "Coverage阈值",
+        min_value=0.0,
+        max_value=1.0,
+        value=float(query_state["min_coverage"]),
+        step=0.05,
+    )
+    min_valid_days = int(
+        filter_col4.number_input("最小有效天数", min_value=0, value=int(query_state["min_valid_days"]), step=1)
+    )
 
     factor_options = sorted({str(x) for x in base_df["factor_name"].dropna().astype(str).tolist()})
     label_options = sorted({str(x) for x in base_df["label_name"].dropna().astype(str).tolist()})
@@ -85,18 +122,46 @@ def main() -> None:
     max_end = pd.to_datetime(base_df["end_date"], errors="coerce").max()
 
     filter_col5, filter_col6, filter_col7, filter_col8 = st.columns(4)
-    selected_factors = filter_col5.multiselect("因子", options=factor_options, default=[])
-    selected_labels = filter_col6.multiselect("标签", options=label_options, default=[])
-    selected_quantiles = filter_col7.multiselect("分组数", options=quantile_options, default=[])
+    factor_default = [x for x in query_state["factors"] if x in factor_options]
+    label_default = [x for x in query_state["labels"] if x in label_options]
+    quant_default = [x for x in query_state["quantiles"] if x in quantile_options]
+    selected_factors = filter_col5.multiselect("因子", options=factor_options, default=factor_default)
+    selected_labels = filter_col6.multiselect("标签", options=label_options, default=label_default)
+    selected_quantiles = filter_col7.multiselect("分组数", options=quantile_options, default=quant_default)
+    default_start = query_state.get("date_start")
+    default_end = query_state.get("date_end")
+    if default_start and default_end:
+        start_ts = pd.to_datetime(default_start, errors="coerce")
+        end_ts = pd.to_datetime(default_end, errors="coerce")
+        if pd.notna(start_ts) and pd.notna(end_ts):
+            date_default = (start_ts.date(), end_ts.date())
+        else:
+            date_default = (min_start.date(), max_end.date()) if pd.notna(min_start) and pd.notna(max_end) else ()
+    else:
+        date_default = (min_start.date(), max_end.date()) if pd.notna(min_start) and pd.notna(max_end) else ()
     date_range = filter_col8.date_input(
         "时间区间",
-        value=(min_start.date(), max_end.date()) if pd.notna(min_start) and pd.notna(max_end) else (),
+        value=date_default,
     )
     date_start = None
     date_end = None
     if isinstance(date_range, tuple) and len(date_range) == 2:
         date_start = str(date_range[0])
         date_end = str(date_range[1])
+
+    _sync_overview_query_params(
+        {
+            "sort_by": sort_by,
+            "low_coverage_mode": low_coverage_mode,
+            "min_coverage": float(min_coverage),
+            "min_valid_days": int(min_valid_days),
+            "factors": selected_factors,
+            "labels": selected_labels,
+            "quantiles": selected_quantiles,
+            "date_start": date_start,
+            "date_end": date_end,
+        }
+    )
 
     table = filter_and_sort_overview(
         base_df,
@@ -129,15 +194,54 @@ def main() -> None:
         st.warning("当前筛选条件下无结果。")
         return
 
+    chart_col1, chart_col2 = st.columns(2)
+    factor_bar, scatter = build_overview_chart_data(table, sort_by=sort_by)
+    chart_col1.markdown("**Top 因子摘要**")
+    if factor_bar.empty:
+        chart_col1.info("无可用数据")
+    else:
+        chart_col1.bar_chart(factor_bar.set_index("factor_name")["score"])
+    chart_col2.markdown("**覆盖率 vs IC_IR**")
+    if scatter.empty:
+        chart_col2.info("无可用数据")
+    else:
+        chart_col2.scatter_chart(scatter, x="avg_daily_coverage", y="ic_ir")
+
     display_df = export_df.copy()
     st.dataframe(display_df.style.apply(_gray_low_coverage, axis=1), use_container_width=True, hide_index=True)
-    st.subheader("总览")
+    st.subheader("详情入口")
+
+    visible_ids = display_df["result_id"].astype(str).tolist()
+    all_rows_dict = {
+        str(r.get("result_id", "")): r
+        for r in all_rows
+        if isinstance(r, dict) and str(r.get("result_id", ""))
+    }
+    visible_rows_ordered = [all_rows_dict[rid] for rid in visible_ids if rid in all_rows_dict]
+    visible_group_keys = {str(r.get("group_key", "")) for r in visible_rows_ordered}
+    allowed_rows_ordered = list(visible_rows_ordered)
+    allowed_ids = {str(r.get("result_id", "")) for r in allowed_rows_ordered}
+    for r in all_rows:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("group_key", "")) not in visible_group_keys:
+            continue
+        rid = str(r.get("result_id", ""))
+        if not rid or rid in allowed_ids:
+            continue
+        allowed_rows_ordered.append(r)
+        allowed_ids.add(rid)
+    allowed_rows_dict = {
+        str(r.get("result_id", "")): r
+        for r in allowed_rows_ordered
+        if str(r.get("result_id", ""))
+    }
 
     query_result_id = _query_param_result_id()
     selected_seed, options = resolve_selected_result_id(
         query_result_id=query_result_id,
-        latest_rows=[r for r in latest if str(r.get("result_id", "")) in set(display_df["result_id"].astype(str).tolist())],
-        all_rows=[r for r in all_rows if isinstance(r, dict)],
+        latest_rows=visible_rows_ordered,
+        all_rows=allowed_rows_ordered,
     )
     if not options:
         st.info("未发现可选结果。")
@@ -147,7 +251,7 @@ def main() -> None:
     if str(st.query_params.get("result_id", "")) != str(selected_result_id):
         st.query_params["result_id"] = str(selected_result_id)
 
-    selected = next((r for r in all_rows if isinstance(r, dict) and str(r.get("result_id")) == str(selected_result_id)), None)
+    selected = allowed_rows_dict.get(str(selected_result_id))
     if not isinstance(selected, dict):
         st.warning("未找到选中的结果。")
         return
@@ -159,7 +263,46 @@ def main() -> None:
     cols[2].metric("Date Range", f"{selected.get('start_date', '')} ~ {selected.get('end_date', '')}")
     cols[3].metric("Generated At", str(selected.get("generated_at", "")))
 
+    versions = versions_for_group(index, str(selected.get("group_key", "")))
+    version_label_to_id: dict[str, str] = {}
+    for v in versions:
+        rid = str(v.get("result_id", ""))
+        generated_at = str(v.get("generated_at", ""))
+        is_latest = bool(v.get("is_latest", False))
+        label = f"{generated_at} | {rid}" + (" | latest" if is_latest else "")
+        version_label_to_id[label] = rid
+    version_labels = list(version_label_to_id.keys())
+    default_version_label = next((k for k, rid in version_label_to_id.items() if rid == str(selected_result_id)), None)
+    if default_version_label is None and version_labels:
+        default_version_label = version_labels[0]
+
+    st.markdown("**版本切换**")
+    chosen_version_label = st.selectbox(
+        "同参数组合历史版本",
+        options=version_labels,
+        index=(version_labels.index(default_version_label) if (default_version_label in version_labels) else 0),
+    )
+    chosen_version_id = version_label_to_id.get(chosen_version_label, str(selected_result_id))
+    if chosen_version_id != str(selected_result_id):
+        selected = allowed_rows_dict.get(chosen_version_id) or all_rows_dict.get(chosen_version_id) or next(
+            (v for v in versions if str(v.get("result_id", "")) == chosen_version_id),
+            selected,
+        )
+        selected_result_id = chosen_version_id
+    if str(st.query_params.get("result_id", "")) != str(selected_result_id):
+        st.query_params["result_id"] = str(selected_result_id)
+    context = build_detail_context(selected)
+    st.markdown(
+        f"**当前版本**: `{context['result_id']}`  \n"
+        f"**研究上下文**: `{context['factor_name']} | {context['label_name']} | {context['start_date']}~{context['end_date']}`  \n"
+        f"**生成时间**: `{context['generated_at']}`"
+    )
+    with st.expander("版本上下文（调试/核对）", expanded=False):
+        st.code(context["group_key"] or "(empty)")
+
     m = selected.get("summary_metrics", {})
+
+    st.markdown("**核心摘要卡片**")
     cols2 = st.columns(6)
     cols2[0].metric("IC IR", _format_metric(m.get("ic_ir")))
     cols2[1].metric("Mean IC", _format_metric(m.get("mean_ic")))
@@ -168,8 +311,22 @@ def main() -> None:
     cols2[4].metric("Coverage Days", _format_metric(m.get("coverage_days")))
     cols2[5].metric("Valid Days", _format_metric(m.get("valid_days")))
 
-    st.markdown("**历史版本**")
-    versions = versions_for_group(index, str(selected.get("group_key", "")))
+    artifacts = load_detail_artifacts(selected)
+    daily_ic_df = build_daily_ic_chart_df(artifacts["daily_ic"])
+    rolling_ic_df = build_rolling_ic_chart_df(artifacts["rolling_ic"])
+    chart_col1, chart_col2 = st.columns(2)
+    chart_col1.markdown("**Daily IC / Rank IC**")
+    if daily_ic_df.empty:
+        chart_col1.info(missing_artifact_message("daily_ic.parquet"))
+    else:
+        chart_col1.line_chart(daily_ic_df.set_index("trade_date"))
+    chart_col2.markdown("**Rolling IC**")
+    if rolling_ic_df.empty:
+        chart_col2.info(missing_artifact_message("rolling_ic.parquet"))
+    else:
+        chart_col2.line_chart(rolling_ic_df.set_index("trade_date"))
+
+    st.markdown("**历史版本列表**")
     version_df = pd.DataFrame(
         [
             {

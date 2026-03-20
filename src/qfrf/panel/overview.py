@@ -76,8 +76,6 @@ def filter_and_sort_overview(
         end_ts = pd.to_datetime(date_end, errors="coerce")
         if pd.notna(end_ts):
             out = out[out["start_ts"] <= end_ts]
-    if min_coverage is not None:
-        out = out[out["avg_daily_coverage"].fillna(-1.0) >= float(min_coverage)]
     if min_valid_days is not None:
         out = out[out["valid_days"].fillna(-1).astype(int) >= int(min_valid_days)]
 
@@ -93,3 +91,27 @@ def filter_and_sort_overview(
     out = out.sort_values([key, "generated_at"], ascending=[False, False]).reset_index(drop=True)
     return out
 
+
+def build_overview_chart_data(df: pd.DataFrame, *, sort_by: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    if df.empty:
+        return pd.DataFrame(columns=["factor_name", "score"]), pd.DataFrame(columns=["avg_daily_coverage", "ic_ir"])
+
+    key = sort_by if sort_by in SORTABLE_METRICS else "ic_ir"
+    chart_base = df.copy()
+    chart_base[key] = pd.to_numeric(chart_base[key], errors="coerce")
+    factor_bar = (
+        chart_base.groupby("factor_name", dropna=True)[key]
+        .mean()
+        .sort_values(ascending=False)
+        .head(12)
+        .rename("score")
+        .reset_index()
+    )
+
+    scatter = chart_base.copy()
+    scatter["avg_daily_coverage"] = pd.to_numeric(scatter["avg_daily_coverage"], errors="coerce")
+    scatter["ic_ir"] = pd.to_numeric(scatter["ic_ir"], errors="coerce")
+    scatter = scatter[["result_id", "factor_name", "label_name", "avg_daily_coverage", "ic_ir"]].dropna(
+        subset=["avg_daily_coverage", "ic_ir"]
+    )
+    return factor_bar, scatter
