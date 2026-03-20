@@ -60,7 +60,13 @@ from qfrf.panel.presentation import (  # noqa: E402
     term_with_help,
 )
 from qfrf.panel.exporting import build_single_factor_export_bundle  # noqa: E402
-from qfrf.panel.params import available_param_options, build_missing_result_hint, find_matching_results  # noqa: E402
+from qfrf.panel.params import (  # noqa: E402
+    available_param_options,
+    build_missing_result_hint,
+    build_task_param_context,
+    find_matching_results,
+    validate_task_params,
+)
 from qfrf.panel.session import (  # noqa: E402
     attach_params_snapshot_to_session,
     attach_result_to_session,
@@ -993,41 +999,64 @@ def main() -> None:
     st.markdown("**参数切换（优先读取已有结果）**")
     param_scope_rows = [r for r in allowed_rows_ordered if isinstance(r, dict)]
     param_options = available_param_options(param_scope_rows)
+    task_param_context = build_task_param_context(
+        preferred_start_date=str(selected.get("start_date", "")),
+        preferred_end_date=str(selected.get("end_date", "")),
+    )
     default_factor = str(selected.get("factor_name", ""))
     default_label = str(selected.get("label_name", ""))
     default_nq = int(selected.get("n_quantiles", 0) or 0)
     default_pre_hash = str(selected.get("preprocessing_hash", ""))
+    task_factor_options = [str(x) for x in task_param_context.get("available_factors", []) if str(x)]
+    task_label_options = [str(x) for x in task_param_context.get("available_labels", []) if str(x)]
+    task_context_reasons = [str(x) for x in task_param_context.get("empty_reasons", []) if str(x)]
+    if task_context_reasons:
+        st.info("任务参数资源诊断:\n" + "\n".join([f"- {x}" for x in task_context_reasons[:4]]))
+    if not task_factor_options:
+        task_factor_options = ["<资源不可用>"]
+    if not task_label_options:
+        task_label_options = ["<资源不可用>"]
+    quantile_options = sorted(
+        {
+            int(x)
+            for x in [task_param_context.get("default_n_quantiles", 10), default_nq]
+            + [int(v) for v in param_options.get("n_quantiles", [])]
+            if int(x or 0) >= 2
+        }
+    )
+    if not quantile_options:
+        quantile_options = [10]
     param_cols = st.columns(5)
     chosen_factor = param_cols[0].selectbox(
         "参数: 因子",
-        options=param_options["factor_name"] or [default_factor],
-        index=(param_options["factor_name"].index(default_factor) if default_factor in param_options["factor_name"] else 0),
+        options=task_factor_options,
+        index=(task_factor_options.index(default_factor) if default_factor in task_factor_options else 0),
     )
     chosen_label = param_cols[1].selectbox(
         "参数: 标签",
-        options=param_options["label_name"] or [default_label],
-        index=(param_options["label_name"].index(default_label) if default_label in param_options["label_name"] else 0),
+        options=task_label_options,
+        index=(task_label_options.index(default_label) if default_label in task_label_options else 0),
     )
-    chosen_nq = int(
-        param_cols[2].selectbox(
-            "参数: 分组数",
-            options=param_options["n_quantiles"] or [default_nq],
-            index=(param_options["n_quantiles"].index(default_nq) if default_nq in param_options["n_quantiles"] else 0),
-        )
-    )
+    chosen_nq = int(param_cols[2].number_input("参数: 分组数", min_value=2, value=int(default_nq or quantile_options[0]), step=1))
     pre_hash_options = ["any"] + [h for h in param_options["preprocessing_hash"] if h]
     chosen_pre_hash = param_cols[3].selectbox(
         "参数: 预处理Hash",
         options=pre_hash_options,
         index=(pre_hash_options.index(default_pre_hash) if default_pre_hash in pre_hash_options else 0),
     )
+    context_start = pd.to_datetime(str(task_param_context.get("default_start_date", "")), errors="coerce")
+    context_end = pd.to_datetime(str(task_param_context.get("default_end_date", "")), errors="coerce")
     current_start = pd.to_datetime(str(selected.get("start_date", "")), errors="coerce")
     current_end = pd.to_datetime(str(selected.get("end_date", "")), errors="coerce")
     chosen_date_range = param_cols[4].date_input(
         "参数: 时间区间",
         value=(
-            current_start.date() if pd.notna(current_start) else pd.Timestamp("2025-01-01").date(),
-            current_end.date() if pd.notna(current_end) else pd.Timestamp("2025-12-31").date(),
+            current_start.date()
+            if pd.notna(current_start)
+            else (context_start.date() if pd.notna(context_start) else pd.Timestamp("2025-01-01").date()),
+            current_end.date()
+            if pd.notna(current_end)
+            else (context_end.date() if pd.notna(context_end) else pd.Timestamp("2025-12-31").date()),
         ),
     )
     chosen_start = str(chosen_date_range[0]) if isinstance(chosen_date_range, tuple) and len(chosen_date_range) == 2 else str(selected.get("start_date", ""))
@@ -1044,70 +1073,94 @@ def main() -> None:
         ]
     )
     if params_changed:
-        matched = find_matching_results(
-            param_scope_rows,
-            factor_name=chosen_factor,
-            label_name=chosen_label,
-            n_quantiles=chosen_nq,
-            start_date=chosen_start,
-            end_date=chosen_end,
-            preprocessing_hash=chosen_pre_hash,
+        validate_errors = validate_task_params(
+            task_param_context,
+            factor_name=str(chosen_factor),
+            label_name=str(chosen_label),
+            start_date=str(chosen_start),
+            end_date=str(chosen_end),
+            n_quantiles=int(chosen_nq),
         )
-        if not matched:
-            st.warning("未找到匹配参数结果。")
-            st.code(
-                build_missing_result_hint(
-                    factor_name=chosen_factor,
-                    label_name=chosen_label,
-                    start_date=chosen_start,
-                    end_date=chosen_end,
-                    n_quantiles=chosen_nq,
-                )
-            )
-            if st.button("创建评估任务（当前参数）"):
-                task, reused = _submit_single_eval_task(
-                    task_center,
-                    factor_name=chosen_factor,
-                    label_name=chosen_label,
-                    start_date=chosen_start,
-                    end_date=chosen_end,
-                    n_quantiles=int(chosen_nq),
-                    artifacts_root=artifacts_root,
-                )
-                if reused == "running":
-                    st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
-                elif reused == "success":
-                    st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
-                else:
-                    st.info(f"已创建评估任务: {task.get('task_id')}")
-                task_center.tick()
+        if validate_errors:
+            st.warning("任务参数校验失败，无法提交。")
+            st.code("\n".join([f"- {x}" for x in validate_errors]))
         else:
-            current_id = str(selected.get("result_id", ""))
-            selected = next((r for r in matched if str(r.get("result_id", "")) == current_id), matched[0])
-            selected_result_id = str(selected.get("result_id", selected_result_id))
-            if str(st.query_params.get("result_id", "")) != str(selected_result_id):
-                st.query_params["result_id"] = str(selected_result_id)
+            matched = find_matching_results(
+                param_scope_rows,
+                factor_name=chosen_factor,
+                label_name=chosen_label,
+                n_quantiles=chosen_nq,
+                start_date=chosen_start,
+                end_date=chosen_end,
+                preprocessing_hash=chosen_pre_hash,
+            )
+            if not matched:
+                st.warning("未找到匹配参数结果。")
+                st.code(
+                    build_missing_result_hint(
+                        factor_name=chosen_factor,
+                        label_name=chosen_label,
+                        start_date=chosen_start,
+                        end_date=chosen_end,
+                        n_quantiles=chosen_nq,
+                    )
+                )
+                if st.button("创建评估任务（当前参数）"):
+                    task, reused = _submit_single_eval_task(
+                        task_center,
+                        factor_name=chosen_factor,
+                        label_name=chosen_label,
+                        start_date=chosen_start,
+                        end_date=chosen_end,
+                        n_quantiles=int(chosen_nq),
+                        artifacts_root=artifacts_root,
+                    )
+                    if reused == "running":
+                        st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
+                    elif reused == "success":
+                        st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+                    else:
+                        st.info(f"已创建评估任务: {task.get('task_id')}")
+                    task_center.tick()
+            else:
+                current_id = str(selected.get("result_id", ""))
+                selected = next((r for r in matched if str(r.get("result_id", "")) == current_id), matched[0])
+                selected_result_id = str(selected.get("result_id", selected_result_id))
+                if str(st.query_params.get("result_id", "")) != str(selected_result_id):
+                    st.query_params["result_id"] = str(selected_result_id)
 
     if st.button("发起单因子评估（当前详情参数）"):
-        task, reused = _submit_single_eval_task(
-            task_center,
+        selected_validate_errors = validate_task_params(
+            task_param_context,
             factor_name=str(selected.get("factor_name", "")),
             label_name=str(selected.get("label_name", "")),
             start_date=str(selected.get("start_date", "")),
             end_date=str(selected.get("end_date", "")),
             n_quantiles=int(selected.get("n_quantiles", 0) or 10),
-            artifacts_root=artifacts_root,
-            min_samples_per_day=int(selected.get("summary_metrics", {}).get("min_samples_per_day", 30) or 30)
-            if isinstance(selected.get("summary_metrics", {}), dict)
-            else 30,
         )
-        if reused == "running":
-            st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
-        elif reused == "success":
-            st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+        if selected_validate_errors:
+            st.warning("任务参数校验失败，无法提交。")
+            st.code("\n".join([f"- {x}" for x in selected_validate_errors]))
         else:
-            st.info(f"已创建评估任务: {task.get('task_id')}")
-        task_center.tick()
+            task, reused = _submit_single_eval_task(
+                task_center,
+                factor_name=str(selected.get("factor_name", "")),
+                label_name=str(selected.get("label_name", "")),
+                start_date=str(selected.get("start_date", "")),
+                end_date=str(selected.get("end_date", "")),
+                n_quantiles=int(selected.get("n_quantiles", 0) or 10),
+                artifacts_root=artifacts_root,
+                min_samples_per_day=int(selected.get("summary_metrics", {}).get("min_samples_per_day", 30) or 30)
+                if isinstance(selected.get("summary_metrics", {}), dict)
+                else 30,
+            )
+            if reused == "running":
+                st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
+            elif reused == "success":
+                st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+            else:
+                st.info(f"已创建评估任务: {task.get('task_id')}")
+            task_center.tick()
 
     cols = st.columns(4)
     cols[0].metric("Factor", str(selected.get("factor_name", "")))

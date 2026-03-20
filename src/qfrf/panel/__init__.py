@@ -12,6 +12,7 @@ from qfrf.panel.exporting import (
     build_single_factor_pdf,
     build_single_factor_png,
 )
+from qfrf.panel.params import build_task_param_context, validate_task_params
 from qfrf.panel.session import (
     attach_params_snapshot_to_session,
     attach_result_to_session,
@@ -37,6 +38,8 @@ __all__ = [
     "build_single_factor_png",
     "build_single_factor_pdf",
     "build_single_factor_export_bundle",
+    "build_task_param_context",
+    "validate_task_params",
     "load_factor_tags",
     "save_factor_tags",
     "upsert_factor_tags",

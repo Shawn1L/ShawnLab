@@ -655,6 +655,66 @@ def test_detail_page_can_submit_topk_backtest_task(monkeypatch):
     assert captured["k"] == 20
 
 
+def test_detail_page_blocks_single_eval_submit_when_task_resources_unavailable(monkeypatch):
+    module = _load_module()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "发起单因子评估（当前详情参数）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(
+        module,
+        "build_task_param_context",
+        lambda **kwargs: {
+            "available_factors": [],
+            "available_labels": [],
+            "available_start_date": "",
+            "available_end_date": "",
+            "default_start_date": "",
+            "default_end_date": "",
+            "default_n_quantiles": 10,
+            "empty_reasons": ["mocked-unavailable"],
+        },
+    )
+
+    called = {"submit": False}
+
+    def _fake_submit(*args, **kwargs):
+        called["submit"] = True
+        return {"task_id": "never"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+
+    module.main()
+    assert called["submit"] is False
+    assert any("任务参数校验失败" in w for w in fake_st.warnings)
+
+
 def test_submit_topk_backtest_task_command_contains_research_context():
     module = _load_module()
     captured: dict[str, Any] = {}
