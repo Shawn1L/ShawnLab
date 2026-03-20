@@ -378,6 +378,9 @@ def test_page_flow_version_switch_updates_query_and_loads_selected_version(monke
         return {
             "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
             "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
         }
 
     monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
@@ -418,6 +421,9 @@ def test_page_flow_allows_historical_deep_link_in_visible_group(monkeypatch):
         return {
             "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
             "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
         }
 
     monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)

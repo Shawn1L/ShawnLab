@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 
@@ -22,6 +23,9 @@ def load_detail_artifacts(record: dict[str, Any]) -> dict[str, pd.DataFrame]:
         paths = {}
     daily_ic = _safe_read_parquet(str(paths.get("daily_ic_parquet", "")))
     rolling_ic = _safe_read_parquet(str(paths.get("rolling_ic_parquet", "")))
+    daily_quantile_returns = _safe_read_parquet(str(paths.get("daily_quantile_returns_parquet", "")))
+    daily_spread = _safe_read_parquet(str(paths.get("daily_spread_parquet", "")))
+    factor_distribution = _safe_read_parquet(str(paths.get("factor_distribution_parquet", "")))
 
     if not daily_ic.empty and "trade_date" in daily_ic.columns:
         daily_ic = daily_ic.copy()
@@ -33,9 +37,27 @@ def load_detail_artifacts(record: dict[str, Any]) -> dict[str, pd.DataFrame]:
         rolling_ic["trade_date"] = pd.to_datetime(rolling_ic["trade_date"], errors="coerce")
         rolling_ic = rolling_ic.sort_values("trade_date").reset_index(drop=True)
 
+    if not daily_quantile_returns.empty and "trade_date" in daily_quantile_returns.columns:
+        daily_quantile_returns = daily_quantile_returns.copy()
+        daily_quantile_returns["trade_date"] = pd.to_datetime(daily_quantile_returns["trade_date"], errors="coerce")
+        daily_quantile_returns = daily_quantile_returns.sort_values(["trade_date", "quantile"]).reset_index(drop=True)
+
+    if not daily_spread.empty and "trade_date" in daily_spread.columns:
+        daily_spread = daily_spread.copy()
+        daily_spread["trade_date"] = pd.to_datetime(daily_spread["trade_date"], errors="coerce")
+        daily_spread = daily_spread.sort_values("trade_date").reset_index(drop=True)
+
+    if not factor_distribution.empty and "trade_date" in factor_distribution.columns:
+        factor_distribution = factor_distribution.copy()
+        factor_distribution["trade_date"] = pd.to_datetime(factor_distribution["trade_date"], errors="coerce")
+        factor_distribution = factor_distribution.sort_values(["trade_date", "quantile"]).reset_index(drop=True)
+
     return {
         "daily_ic": daily_ic,
         "rolling_ic": rolling_ic,
+        "daily_quantile_returns": daily_quantile_returns,
+        "daily_spread": daily_spread,
+        "factor_distribution": factor_distribution,
     }
 
 
@@ -75,3 +97,71 @@ def build_rolling_ic_chart_df(rolling_ic: pd.DataFrame) -> pd.DataFrame:
         if c in out.columns:
             out[c] = pd.to_numeric(out[c], errors="coerce")
     return out.dropna(subset=["trade_date"]).reset_index(drop=True)
+
+
+def build_quantile_returns_chart_df(daily_quantile_returns: pd.DataFrame) -> pd.DataFrame:
+    if daily_quantile_returns.empty:
+        return pd.DataFrame(columns=["trade_date"])
+    req = {"trade_date", "quantile", "avg_label"}
+    if not req.issubset(set(daily_quantile_returns.columns)):
+        return pd.DataFrame(columns=["trade_date"])
+    work = daily_quantile_returns[list(req)].copy()
+    work["avg_label"] = pd.to_numeric(work["avg_label"], errors="coerce")
+    work["quantile"] = pd.to_numeric(work["quantile"], errors="coerce").astype("Int64")
+    pivot = (
+        work.pivot_table(index="trade_date", columns="quantile", values="avg_label", aggfunc="mean")
+        .sort_index()
+        .reset_index()
+    )
+    rename_map = {c: f"Q{int(c)}" for c in pivot.columns if c != "trade_date"}
+    return pivot.rename(columns=rename_map)
+
+
+def build_spread_chart_df(daily_spread: pd.DataFrame) -> pd.DataFrame:
+    if daily_spread.empty:
+        return pd.DataFrame(columns=["trade_date", "spread_return"])
+    if not {"trade_date", "spread_return"}.issubset(set(daily_spread.columns)):
+        return pd.DataFrame(columns=["trade_date", "spread_return"])
+    out = daily_spread[["trade_date", "spread_return"]].copy()
+    out["spread_return"] = pd.to_numeric(out["spread_return"], errors="coerce")
+    return out.dropna(subset=["trade_date"]).reset_index(drop=True)
+
+
+def build_coverage_timeline_df(daily_ic: pd.DataFrame) -> pd.DataFrame:
+    if daily_ic.empty or "trade_date" not in daily_ic.columns:
+        return pd.DataFrame(columns=["trade_date", "sample_n", "coverage_ratio"])
+    out = daily_ic[["trade_date"]].copy()
+    if "n" in daily_ic.columns:
+        out["sample_n"] = pd.to_numeric(daily_ic["n"], errors="coerce")
+    else:
+        out["sample_n"] = pd.NA
+    max_n = pd.to_numeric(out["sample_n"], errors="coerce").max()
+    if pd.notna(max_n) and float(max_n) > 0:
+        out["coverage_ratio"] = pd.to_numeric(out["sample_n"], errors="coerce") / float(max_n)
+    else:
+        out["coverage_ratio"] = pd.NA
+    return out.dropna(subset=["trade_date"]).reset_index(drop=True)
+
+
+def build_factor_distribution_hist_df(factor_distribution: pd.DataFrame) -> pd.DataFrame:
+    if factor_distribution.empty:
+        return pd.DataFrame(columns=["quantile", "n"])
+    if not {"quantile", "n"}.issubset(set(factor_distribution.columns)):
+        return pd.DataFrame(columns=["quantile", "n"])
+    out = factor_distribution[["quantile", "n"]].copy()
+    out["quantile"] = pd.to_numeric(out["quantile"], errors="coerce").astype("Int64")
+    out["n"] = pd.to_numeric(out["n"], errors="coerce")
+    agg = out.groupby("quantile", dropna=True)["n"].mean().reset_index().sort_values("quantile")
+    agg["quantile"] = agg["quantile"].astype(int).astype(str).radd("Q")
+    return agg
+
+
+def build_ic_histogram_df(daily_ic: pd.DataFrame, *, bins: int = 20) -> pd.DataFrame:
+    if daily_ic.empty or "ic" not in daily_ic.columns:
+        return pd.DataFrame(columns=["bin", "count"])
+    series = pd.to_numeric(daily_ic["ic"], errors="coerce").dropna()
+    if series.empty:
+        return pd.DataFrame(columns=["bin", "count"])
+    counts, edges = np.histogram(series.values, bins=max(5, int(bins)))
+    labels = [f"{edges[i]:.3f}..{edges[i+1]:.3f}" for i in range(len(edges) - 1)]
+    return pd.DataFrame({"bin": labels, "count": counts})
