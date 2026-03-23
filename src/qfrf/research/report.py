@@ -61,7 +61,6 @@ def write_evaluation_artifacts(
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
 
-    (root / "summary.json").write_text(_to_json_text(result.summary), encoding="utf-8")
     result.daily_ic.to_parquet(root / "daily_ic.parquet", index=False)
     result.rolling_ic.to_parquet(root / "rolling_ic.parquet", index=False)
     result.daily_quantile_returns.to_parquet(root / "daily_quantile_returns.parquet", index=False)
@@ -77,4 +76,9 @@ def write_evaluation_artifacts(
         summary=result.summary,
     )
     (root / "report.md").write_text(report_md, encoding="utf-8")
+    (root / "summary.json").write_text(_to_json_text(result.summary), encoding="utf-8")
+    (root / "done.marker").write_text(
+        _to_json_text({"status": "done", "generated_at_utc": pd.Timestamp.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")}),
+        encoding="utf-8",
+    )
     return root

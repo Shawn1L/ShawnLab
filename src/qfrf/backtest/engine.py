@@ -115,7 +115,6 @@ class BacktestEngine:
                     if pending_rebalance and pending_rebalance.execute_date == event.trade_date:
                         events.put(pending_rebalance)
                         pending_rebalance = None
-                    self.portfolio.mark_to_market(trade_date=event.trade_date, snapshot=event.snapshot)
                     if not event.snapshot.empty:
                         for code in event.snapshot["ts_code"].astype(str).unique().tolist():
                             history_count[code] = int(history_count.get(code, 0)) + 1
@@ -185,6 +184,8 @@ class BacktestEngine:
                     self.portfolio.apply_fills([fill])
                 else:
                     raise ValueError(f"Unknown event type: {event.event_type}")
+            # Record end-of-day state only after all events (including same-day fills) are processed.
+            self.portfolio.mark_to_market(trade_date=date_str, snapshot=snapshot)
 
         out_dir = Path(self.config.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -210,8 +211,12 @@ class BacktestEngine:
         summary["rebalance_freq"] = self.strategy.rebalance_freq
         summary["max_position_weight"] = float(self.config.max_position_weight)
 
-        (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         equity_curve.to_parquet(out_dir / "equity_curve.parquet", index=False)
         trades_df.to_parquet(out_dir / "trades.parquet", index=False)
         positions_df.to_parquet(out_dir / "positions.parquet", index=False)
+        (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out_dir / "done.marker").write_text(
+            json.dumps({"status": "done", "generated_at_utc": pd.Timestamp.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")}),
+            encoding="utf-8",
+        )
         return summary

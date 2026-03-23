@@ -14,6 +14,21 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _parse_iso_utc(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 def _stable_json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -31,6 +46,27 @@ def _tail_lines(path: Path, max_lines: int = 200) -> str:
     except Exception:
         return ""
     return "\n".join(lines[-max(1, int(max_lines)) :])
+
+
+_TASK_REQUIRED_FILES: dict[str, tuple[str, ...]] = {
+    "single_eval": (
+        "done.marker",
+        "summary.json",
+        "daily_ic.parquet",
+        "rolling_ic.parquet",
+        "daily_quantile_returns.parquet",
+        "daily_spread.parquet",
+        "factor_distribution.parquet",
+        "report.md",
+    ),
+    "topk_backtest": (
+        "done.marker",
+        "summary.json",
+        "equity_curve.parquet",
+        "trades.parquet",
+        "positions.parquet",
+    ),
+}
 
 
 class TaskCenter:
@@ -54,12 +90,53 @@ class TaskCenter:
         changed = False
         for rec in self._records:
             if str(rec.get("status", "")) == "running":
-                rec["status"] = "interrupted"
-                rec["ended_at"] = self._now_iso()
-                rec["error"] = "app_restarted_process_lost"
+                artifact_ready = self._is_artifact_ready_for_recovery(rec)
+                if artifact_ready:
+                    rec["status"] = "success"
+                    if not str(rec.get("ended_at", "")).strip():
+                        rec["ended_at"] = self._now_iso()
+                    rec["error"] = ""
+                else:
+                    rec["status"] = "interrupted"
+                    if not str(rec.get("ended_at", "")).strip():
+                        rec["ended_at"] = self._now_iso()
+                    rec["error"] = "app_restarted_process_lost"
                 changed = True
         if changed:
             self._save()
+
+    def _required_artifacts_exist(self, rec: dict[str, Any]) -> bool:
+        artifact_path = str(rec.get("artifact_path", "")).strip()
+        if not artifact_path:
+            return True
+        p = Path(artifact_path)
+        if not p.exists():
+            return False
+        required = _TASK_REQUIRED_FILES.get(str(rec.get("task_type", "")))
+        if not required:
+            return True
+        root = p.parent
+        return all((root / name).exists() for name in required)
+
+    def _is_artifact_ready_for_recovery(self, rec: dict[str, Any]) -> bool:
+        if not self._required_artifacts_exist(rec):
+            return False
+        artifact_path = str(rec.get("artifact_path", "")).strip()
+        if not artifact_path:
+            return True
+        # Avoid false positives when a rerun reuses an old artifact path:
+        # only treat as recovered success if artifact mtime is not older
+        # than this task's own start/create timestamp.
+        started = _parse_iso_utc(rec.get("started_at"))
+        created = _parse_iso_utc(rec.get("created_at"))
+        ref_ts = started or created
+        try:
+            artifact_mtime = datetime.fromtimestamp(Path(artifact_path).stat().st_mtime, tz=UTC)
+        except Exception:
+            return False
+        if ref_ts is None:
+            return True
+        return artifact_mtime >= ref_ts
 
     def _load_records(self) -> list[dict[str, Any]]:
         if not self.index_path.exists():
@@ -109,8 +186,7 @@ class TaskCenter:
             if status == "running":
                 return rec, "running"
             if status == "success":
-                artifact_path = str(rec.get("artifact_path", "")).strip()
-                if artifact_path and (not Path(artifact_path).exists()):
+                if not self._required_artifacts_exist(rec):
                     rec["status"] = "failed"
                     rec["error"] = "artifact_missing_after_success"
                     if not str(rec.get("ended_at", "")).strip():
@@ -164,13 +240,15 @@ class TaskCenter:
         params: dict[str, Any],
         command: list[str],
         artifact_path: str = "",
+        allow_reuse: bool = True,
     ) -> tuple[dict[str, Any], str | None]:
-        signature = _task_signature(str(task_type), params)
-        existing, reuse_type = self._find_by_signature(signature)
-        if existing is not None and reuse_type is not None:
-            existing["dedup_hits"] = int(existing.get("dedup_hits", 0) or 0) + 1
-            self._save()
-            return existing, reuse_type
+        if bool(allow_reuse):
+            signature = _task_signature(str(task_type), params)
+            existing, reuse_type = self._find_by_signature(signature)
+            if existing is not None and reuse_type is not None:
+                existing["dedup_hits"] = int(existing.get("dedup_hits", 0) or 0) + 1
+                self._save()
+                return existing, reuse_type
 
         rec = self._create_task_record(
             task_type=task_type,
@@ -256,8 +334,7 @@ class TaskCenter:
             rec["ended_at"] = self._now_iso()
             rec["exit_code"] = int(exit_code)
             if int(exit_code) == 0:
-                artifact_path = str(rec.get("artifact_path", "")).strip()
-                if artifact_path and (not Path(artifact_path).exists()):
+                if not self._required_artifacts_exist(rec):
                     rec["status"] = "failed"
                     rec["error"] = "artifact_not_found_after_success_exit"
                 else:

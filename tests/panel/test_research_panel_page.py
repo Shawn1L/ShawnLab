@@ -8,14 +8,89 @@ from typing import Any
 
 import pandas as pd
 
+_MODULE_CACHE = None
+
+
+class _TestTaskCenter:
+    def __init__(self):
+        self.max_concurrent = 2
+        self._tasks: list[dict[str, Any]] = []
+        self._seq = 0
+
+    def tick(self):
+        return None
+
+    def set_max_concurrent(self, value: int):
+        self.max_concurrent = int(value)
+
+    def submit_task(self, *, task_type: str, params: dict[str, Any], command: list[str], artifact_path: str = "", allow_reuse: bool = True):
+        self._seq += 1
+        task = {
+            "task_id": f"t_{self._seq}",
+            "task_type": str(task_type),
+            "status": "queued",
+            "params": dict(params),
+            "command": [str(x) for x in command],
+            "artifact_path": str(artifact_path),
+            "created_at": "2026-03-20T00:00:00Z",
+            "started_at": "",
+            "ended_at": "",
+            "retry_count": 0,
+            "dedup_hits": 0,
+            "error": "",
+        }
+        self._tasks.insert(0, task)
+        return task, None
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        return list(self._tasks)
+
+    def get_task(self, task_id: str):
+        for t in self._tasks:
+            if str(t.get("task_id", "")) == str(task_id):
+                return t
+        return None
+
+    def read_task_log(self, task_id: str, *, max_lines: int = 200) -> str:
+        return ""
+
+    def retry_task(self, task_id: str):
+        src = self.get_task(task_id)
+        if not isinstance(src, dict):
+            return None
+        self._seq += 1
+        cloned = dict(src)
+        cloned["task_id"] = f"t_{self._seq}"
+        cloned["retry_count"] = int(src.get("retry_count", 0) or 0) + 1
+        self._tasks.insert(0, cloned)
+        return cloned
+
 
 def _load_module():
-    script_path = Path("scripts/research_panel.py").resolve()
-    module_name = f"test_research_panel_page_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(module_name, script_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    global _MODULE_CACHE
+    if _MODULE_CACHE is None:
+        script_path = Path("scripts/research_panel.py").resolve()
+        module_name = "test_research_panel_page_cached_module"
+        spec = importlib.util.spec_from_file_location(module_name, script_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _MODULE_CACHE = module
+    module = _MODULE_CACHE
+    # Keep tests isolated when reusing cached module object.
+    if hasattr(module, "_TASK_CENTERS"):
+        module._TASK_CENTERS.clear()
+    module._task_center_for_root = lambda artifacts_root: _TestTaskCenter()
+    module.build_task_param_context = lambda **kwargs: {
+        "available_factors": ["ret_10", "ret_20", "ret_30"],
+        "available_labels": ["label_fwd_5", "label_fwd_10"],
+        "available_start_date": "2025-01-01",
+        "available_end_date": "2025-02-28",
+        "default_start_date": "2025-01-01",
+        "default_end_date": "2025-01-31",
+        "default_n_quantiles": 10,
+        "empty_reasons": [],
+    }
     return module
 
 
@@ -713,6 +788,627 @@ def test_detail_page_blocks_single_eval_submit_when_task_resources_unavailable(m
     module.main()
     assert called["submit"] is False
     assert any("任务参数校验失败" in w for w in fake_st.warnings)
+
+
+def test_new_single_task_entry_can_submit_unseen_params(monkeypatch):
+    module = _load_module()
+    captured: dict[str, Any] = {}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "新建任务: 因子": "ret_new",
+            "新建任务: 标签": "label_new",
+            "新建任务: 分组数": 7,
+            "新建任务: 时间区间": (date(2025, 1, 5), date(2025, 1, 25)),
+            "提交新建单因子任务": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(
+        module,
+        "build_task_param_context",
+        lambda **kwargs: {
+            "available_factors": ["ret_new"],
+            "available_labels": ["label_new"],
+            "available_start_date": "2025-01-01",
+            "available_end_date": "2025-01-31",
+            "default_start_date": "2025-01-05",
+            "default_end_date": "2025-01-25",
+            "default_n_quantiles": 7,
+            "empty_reasons": [],
+        },
+    )
+
+    def _fake_submit(center, **kwargs):
+        captured.update(kwargs)
+        return {"task_id": "new_task_1"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+
+    module.main()
+    assert captured["factor_name"] == "ret_new"
+    assert captured["label_name"] == "label_new"
+    assert captured["start_date"] == "2025-01-05"
+    assert captured["end_date"] == "2025-01-25"
+    assert captured["n_quantiles"] == 7
+    assert fake_st.query_params.get("page") == "任务中心"
+    assert fake_st.query_params.get("task_id") == "new_task_1"
+
+
+def test_new_single_task_entry_existing_match_can_rerun(monkeypatch):
+    module = _load_module()
+    captured: dict[str, Any] = {}
+    payload = _index_payload()
+    payload["factor_results"][1]["preprocessing_hash"] = "h_rerun_ctx"
+    payload["factor_results"][1]["preprocessing_snapshot"] = {
+        "factor_nan_policy": "drop",
+        "label_nan_policy": "keep",
+        "winsorize_method": "winsor_pct",
+        "standardize": False,
+        "min_samples_per_day": 88,
+    }
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "新建任务: 因子": "ret_20",
+            "新建任务: 标签": "label_fwd_5",
+            "新建任务: 分组数": 10,
+            "新建任务: 预处理Hash": "h_rerun_ctx",
+            "新建任务: 时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
+            "重新运行该参数（新建入口）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(
+        module,
+        "build_task_param_context",
+        lambda **kwargs: {
+            "available_factors": ["ret_20"],
+            "available_labels": ["label_fwd_5"],
+            "available_start_date": "2025-01-01",
+            "available_end_date": "2025-01-31",
+            "default_start_date": "2025-01-01",
+            "default_end_date": "2025-01-31",
+            "default_n_quantiles": 10,
+            "empty_reasons": [],
+        },
+    )
+
+    def _fake_submit(center, **kwargs):
+        captured.update(kwargs)
+        return {"task_id": "rerun_task_1"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+
+    module.main()
+    assert captured["factor_name"] == "ret_20"
+    assert captured["allow_reuse"] is False
+    assert captured["factor_nan_policy"] == "drop"
+    assert captured["label_nan_policy"] == "keep"
+    assert captured["winsorize_method"] == "winsor_pct"
+    assert captured["standardize"] is False
+    assert captured["min_samples_per_day"] == 88
+    assert fake_st.query_params.get("page") == "任务中心"
+    assert fake_st.query_params.get("task_id") == "rerun_task_1"
+
+
+def test_new_single_task_entry_rerun_blocks_when_matched_result_is_legacy(monkeypatch):
+    module = _load_module()
+    payload = _index_payload()
+    payload["factor_results"][1]["preprocessing_hash"] = "h_legacy_new_entry"
+    payload["factor_results"][1]["preprocessing_complete"] = False
+    payload["factor_results"][1]["preprocessing_snapshot"] = {}
+    called = {"submit": False}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "新建任务: 因子": "ret_20",
+            "新建任务: 标签": "label_fwd_5",
+            "新建任务: 分组数": 10,
+            "新建任务: 预处理Hash": "h_legacy_new_entry",
+            "新建任务: 时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
+            "重新运行该参数（新建入口）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+
+    def _fake_submit(center, **kwargs):
+        called["submit"] = True
+        return {"task_id": "should_not_submit"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    assert called["submit"] is False
+    assert any("legacy" in w for w in fake_st.warnings)
+
+
+def test_normalize_preprocessing_snapshot_parses_standardize_string_values():
+    module = _load_module()
+    snap_false = module._normalize_preprocessing_snapshot({"standardize": "false"})  # type: ignore[attr-defined]
+    snap_zero = module._normalize_preprocessing_snapshot({"standardize": "0"})  # type: ignore[attr-defined]
+    snap_true = module._normalize_preprocessing_snapshot({"standardize": "1"})  # type: ignore[attr-defined]
+    assert snap_false["standardize"] is False
+    assert snap_zero["standardize"] is False
+    assert snap_true["standardize"] is True
+
+
+def test_new_single_task_entry_matching_uses_preprocessing_hash(monkeypatch):
+    module = _load_module()
+    payload = _index_payload()
+    payload["factor_results"][0]["preprocessing_hash"] = "h_pre_1"
+    payload["factor_results"][1]["preprocessing_hash"] = "h_pre_2"
+    captured: dict[str, Any] = {}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "新建任务: 预处理Hash": "h_pre_2",
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+
+    def _fake_find_matching_results(rows, **kwargs):
+        captured["preprocessing_hash"] = kwargs.get("preprocessing_hash")
+        return []
+
+    monkeypatch.setattr(module, "find_matching_results", _fake_find_matching_results)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    assert captured["preprocessing_hash"] == "h_pre_2"
+
+
+def test_new_single_task_entry_any_hash_does_not_claim_existing_hit(monkeypatch):
+    module = _load_module()
+    payload = _index_payload()
+    payload["factor_results"][1]["preprocessing_hash"] = "h_exist"
+    captured: dict[str, Any] = {}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "新建任务: 因子": "ret_20",
+            "新建任务: 标签": "label_fwd_5",
+            "新建任务: 分组数": 10,
+            "新建任务: 预处理Hash": "any",
+            "新建任务: 时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
+            "提交新建单因子任务": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(module, "find_matching_results", lambda *args, **kwargs: [{"result_id": "should_not_be_used"}])
+
+    def _fake_submit(center, **kwargs):
+        captured.update(kwargs)
+        return {"task_id": "new_any_1"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    assert captured["factor_name"] == "ret_20"
+    assert fake_st.query_params.get("task_id") == "new_any_1"
+
+
+def test_detail_param_create_task_keeps_current_min_samples(monkeypatch):
+    module = _load_module()
+    payload = _index_payload()
+    payload["factor_results"][1]["summary_metrics"]["min_samples_per_day"] = 77
+    captured: dict[str, Any] = {}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "参数: 因子": "ret_10",
+            "创建评估任务（当前参数）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(module, "find_matching_results", lambda *args, **kwargs: [])
+
+    def _fake_submit(center, **kwargs):
+        captured.update(kwargs)
+        return {"task_id": "detail_create_1"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    assert captured["min_samples_per_day"] == 77
+
+
+def test_detail_submit_blocks_when_selected_result_is_legacy_preprocessing(monkeypatch):
+    module = _load_module()
+    payload = _index_payload()
+    payload["factor_results"][1]["preprocessing_complete"] = False
+    payload["factor_results"][1]["preprocessing_snapshot"] = {}
+    called = {"submit": False}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "发起单因子评估（当前详情参数）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+
+    def _fake_submit(center, **kwargs):
+        called["submit"] = True
+        return {"task_id": "legacy_block_1"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    assert called["submit"] is False
+    assert any("legacy" in w for w in fake_st.warnings)
+
+
+def test_detail_param_rerun_keeps_current_min_samples(monkeypatch):
+    module = _load_module()
+    payload = _index_payload()
+    payload["factor_results"][1]["summary_metrics"]["min_samples_per_day"] = 66
+    payload["factor_results"][1]["preprocessing_hash"] = "h_keep"
+    payload["factor_results"][1]["preprocessing_complete"] = True
+    payload["factor_results"][1]["preprocessing_snapshot"] = {
+        "factor_nan_policy": "cross_section_median",
+        "label_nan_policy": "drop",
+        "winsorize_method": "mad",
+        "standardize": True,
+        "min_samples_per_day": 66,
+    }
+    captured: dict[str, Any] = {}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "参数: 分组数": 11,
+            "参数: 预处理Hash": "h_keep",
+            "重新运行（当前参数）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(module, "find_matching_results", lambda *args, **kwargs: [{"result_id": "matched_x"}])
+
+    def _fake_submit(center, **kwargs):
+        captured.update(kwargs)
+        return {"task_id": "detail_rerun_1"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    assert captured["allow_reuse"] is False
+    assert captured["min_samples_per_day"] == 66
+
+
+def test_detail_param_rerun_uses_selected_preprocessing_hash_snapshot(monkeypatch):
+    module = _load_module()
+    payload = _index_payload()
+    payload["factor_results"][1]["preprocessing_hash"] = "h_sel_a"
+    payload["factor_results"][1]["preprocessing_snapshot"] = {
+        "factor_nan_policy": "cross_section_median",
+        "label_nan_policy": "drop",
+        "winsorize_method": "mad",
+        "standardize": True,
+        "min_samples_per_day": 30,
+    }
+    matched_row = {
+        "result_id": "matched_b",
+        "preprocessing_hash": "h_sel_b",
+        "preprocessing_snapshot": {
+            "factor_nan_policy": "drop",
+            "label_nan_policy": "keep",
+            "winsorize_method": "winsor_pct",
+            "standardize": False,
+            "min_samples_per_day": 123,
+        },
+    }
+    captured: dict[str, Any] = {}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "参数: 分组数": 11,
+            "参数: 预处理Hash": "h_sel_b",
+            "重新运行（当前参数）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(module, "find_matching_results", lambda *args, **kwargs: [matched_row])
+
+    def _fake_submit(center, **kwargs):
+        captured.update(kwargs)
+        return {"task_id": "detail_rerun_b"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    assert captured["allow_reuse"] is False
+    assert captured["factor_nan_policy"] == "drop"
+    assert captured["label_nan_policy"] == "keep"
+    assert captured["winsorize_method"] == "winsor_pct"
+    assert captured["standardize"] is False
+    assert captured["min_samples_per_day"] == 123
+
+
+def test_detail_param_rerun_blocks_when_matched_result_is_legacy(monkeypatch):
+    module = _load_module()
+    payload = _index_payload()
+    payload["factor_results"][1]["preprocessing_hash"] = "h_legacy"
+    payload["factor_results"][1]["preprocessing_complete"] = True
+    payload["factor_results"][1]["preprocessing_snapshot"] = {
+        "factor_nan_policy": "cross_section_median",
+        "label_nan_policy": "drop",
+        "winsorize_method": "mad",
+        "standardize": True,
+        "min_samples_per_day": 30,
+    }
+    captured = {"submit": False}
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "总览与详情",
+            "Coverage阈值": 0.0,
+            "低覆盖率处理": "gray",
+            "排序指标": "ic_ir",
+            "最小有效天数": 0,
+            "因子": [],
+            "标签": [],
+            "分组数": [],
+            "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
+            "参数: 分组数": 11,
+            "参数: 预处理Hash": "h_legacy",
+            "重新运行（当前参数）": True,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
+    monkeypatch.setattr(module, "latest_factor_results", lambda p: p["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+    monkeypatch.setattr(
+        module,
+        "find_matching_results",
+        lambda *args, **kwargs: [
+            {
+                "result_id": "legacy_x",
+                "preprocessing_complete": False,
+                "preprocessing_snapshot": {},
+            }
+        ],
+    )
+
+    def _fake_submit(center, **kwargs):
+        captured["submit"] = True
+        return {"task_id": "should_not_submit"}, None
+
+    monkeypatch.setattr(module, "_submit_single_eval_task", _fake_submit)
+    monkeypatch.setattr(
+        module,
+        "load_detail_artifacts",
+        lambda record: {
+            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
+            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1], "rolling_mean_rank_ic": [0.1]}),
+            "daily_quantile_returns": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "avg_label": [0.1]}),
+            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
+            "factor_distribution": pd.DataFrame({"trade_date": ["2025-01-02"], "quantile": [1], "n": [10]}),
+            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
+        },
+    )
+    module.main()
+    assert captured["submit"] is False
+    assert any("legacy" in w for w in fake_st.warnings)
+
+
+def test_task_center_page_highlights_task_from_query(monkeypatch):
+    module = _load_module()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "任务中心",
+        },
+        query_params={"page": "任务中心", "task_id": "t_2"},
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: {"stats": {}, "factor_results": []})
+
+    center = _TestTaskCenter()
+    center.submit_task(task_type="single_eval", params={"factor_name": "ret_10"}, command=["python"], artifact_path="")
+    t2, _ = center.submit_task(task_type="single_eval", params={"factor_name": "ret_20"}, command=["python"], artifact_path="")
+
+    monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: center)
+    module.main()
+
+    assert fake_st.query_params.get("page") == "任务中心"
+    assert fake_st.query_params.get("task_id") == str(t2.get("task_id"))
 
 
 def test_submit_topk_backtest_task_command_contains_research_context():

@@ -98,6 +98,7 @@ def test_evaluate_factor_end_to_end():
     assert (out_dir / "daily_spread.parquet").exists()
     assert (out_dir / "factor_distribution.parquet").exists()
     assert (out_dir / "report.md").exists()
+    assert (out_dir / "done.marker").exists()
 
 
 def test_valid_days_not_overwritten_by_coverage_days():

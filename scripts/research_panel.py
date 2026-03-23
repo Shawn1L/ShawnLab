@@ -62,7 +62,6 @@ from qfrf.panel.presentation import (  # noqa: E402
 from qfrf.panel.exporting import build_single_factor_export_bundle  # noqa: E402
 from qfrf.panel.params import (  # noqa: E402
     available_param_options,
-    build_missing_result_hint,
     build_task_param_context,
     find_matching_results,
     validate_task_params,
@@ -82,6 +81,111 @@ from qfrf.panel.tasks import TaskCenter  # noqa: E402
 
 
 _TASK_CENTERS: dict[str, TaskCenter] = {}
+_DEFAULT_PREPROCESSING: dict[str, object] = {
+    "factor_nan_policy": "cross_section_median",
+    "label_nan_policy": "drop",
+    "winsorize_method": "mad",
+    "standardize": True,
+    "min_samples_per_day": 30,
+}
+_PREPROCESSING_REQUIRED_KEYS = {
+    "factor_nan_policy",
+    "label_nan_policy",
+    "winsorize_method",
+    "standardize",
+    "min_samples_per_day",
+}
+
+
+def _coerce_bool_like(value: object, *, default: bool) -> bool:
+    if isinstance(value, bool):
+        return bool(value)
+    if value is None:
+        return bool(default)
+    if isinstance(value, (int, float)):
+        return bool(int(value))
+    text = str(value).strip().lower()
+    if text in {"true", "1", "yes", "y", "on"}:
+        return True
+    if text in {"false", "0", "no", "n", "off"}:
+        return False
+    return bool(default)
+
+
+def _normalize_preprocessing_snapshot(snapshot: dict[str, object] | None = None) -> dict[str, object]:
+    raw = dict(snapshot or {})
+    factor_nan_policy = str(raw.get("factor_nan_policy", _DEFAULT_PREPROCESSING["factor_nan_policy"]) or "cross_section_median")
+    label_nan_policy = str(raw.get("label_nan_policy", _DEFAULT_PREPROCESSING["label_nan_policy"]) or "drop")
+    winsorize_method_raw = raw.get("winsorize_method", _DEFAULT_PREPROCESSING["winsorize_method"])
+    winsorize_method = "none" if winsorize_method_raw in {None, "", "none"} else str(winsorize_method_raw)
+    standardize = _coerce_bool_like(raw.get("standardize", _DEFAULT_PREPROCESSING["standardize"]), default=True)
+    min_samples_per_day = int(raw.get("min_samples_per_day", _DEFAULT_PREPROCESSING["min_samples_per_day"]) or 30)
+    return {
+        "factor_nan_policy": factor_nan_policy,
+        "label_nan_policy": label_nan_policy,
+        "winsorize_method": winsorize_method,
+        "standardize": standardize,
+        "min_samples_per_day": max(1, int(min_samples_per_day)),
+    }
+
+
+def _row_preprocessing_complete(row: dict[str, object]) -> bool:
+    if "preprocessing_complete" in row:
+        return bool(row.get("preprocessing_complete"))
+    # Backward-compatible fallback for synthetic test payloads lacking this field.
+    return True
+
+
+def _resolve_preprocessing_snapshot_by_hash(
+    rows: list[dict[str, object]],
+    *,
+    preprocessing_hash: str,
+    fallback_snapshot: dict[str, object] | None = None,
+) -> dict[str, object]:
+    pre_hash = str(preprocessing_hash or "").strip()
+    fallback = _normalize_preprocessing_snapshot(fallback_snapshot)
+    if not pre_hash or pre_hash == "any":
+        return fallback
+    matched = [
+        r
+        for r in rows
+        if isinstance(r, dict) and str(r.get("preprocessing_hash", "")).strip() == pre_hash
+    ]
+    if not matched:
+        return fallback
+    matched.sort(key=lambda x: str(x.get("generated_at", "")), reverse=True)
+    top = matched[0]
+    snapshot = top.get("preprocessing_snapshot")
+    if isinstance(snapshot, dict):
+        return _normalize_preprocessing_snapshot(snapshot)
+    return fallback
+
+
+def _resolve_preprocessing_snapshot_for_submit(
+    rows: list[dict[str, object]],
+    *,
+    preprocessing_hash: str,
+    fallback_snapshot: dict[str, object] | None = None,
+) -> tuple[dict[str, object] | None, str | None]:
+    pre_hash = str(preprocessing_hash or "").strip()
+    fallback = _normalize_preprocessing_snapshot(fallback_snapshot)
+    if not pre_hash or pre_hash == "any":
+        return fallback, None
+    matched = [
+        r
+        for r in rows
+        if isinstance(r, dict) and str(r.get("preprocessing_hash", "")).strip() == pre_hash
+    ]
+    if not matched:
+        return None, f"未找到预处理上下文: {pre_hash}"
+    matched.sort(key=lambda x: str(x.get("generated_at", "")), reverse=True)
+    top = matched[0]
+    if not _row_preprocessing_complete(top):
+        return None, f"预处理上下文缺失（legacy），无法无损复跑: {pre_hash}"
+    snapshot = top.get("preprocessing_snapshot")
+    if not isinstance(snapshot, dict) or not _PREPROCESSING_REQUIRED_KEYS.issubset(set(str(k) for k in snapshot.keys())):
+        return None, f"预处理快照不完整，无法无损复跑: {pre_hash}"
+    return _normalize_preprocessing_snapshot(snapshot), None
 
 
 def _format_metric(v) -> str:
@@ -176,6 +280,34 @@ def _query_param_result_id() -> str | None:
     return str(v)
 
 
+def _query_param_page() -> str | None:
+    qp = st.query_params
+    v = qp.get("page")
+    if v is None:
+        return None
+    if isinstance(v, list):
+        return str(v[0]) if v else None
+    return str(v)
+
+
+def _query_param_task_id() -> str | None:
+    qp = st.query_params
+    v = qp.get("task_id")
+    if v is None:
+        return None
+    if isinstance(v, list):
+        return str(v[0]) if v else None
+    return str(v)
+
+
+def _redirect_to_task_center(task_id: str | object) -> None:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return
+    st.query_params["page"] = "任务中心"
+    st.query_params["task_id"] = tid
+
+
 def _sync_overview_query_params(state: dict[str, object]) -> None:
     desired = build_overview_query_params(state)
     qp = st.query_params
@@ -201,8 +333,7 @@ def _stable_suffix(payload: dict[str, object]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
 
 
-def _submit_single_eval_task(
-    center: TaskCenter,
+def _build_single_eval_task_plan(
     *,
     factor_name: str,
     label_name: str,
@@ -210,15 +341,32 @@ def _submit_single_eval_task(
     end_date: str,
     n_quantiles: int,
     artifacts_root: str,
+    factor_nan_policy: str = "cross_section_median",
+    label_nan_policy: str = "drop",
+    winsorize_method: str = "mad",
+    standardize: bool = True,
     min_samples_per_day: int = 30,
-) -> tuple[dict[str, object], str | None]:
+) -> dict[str, object]:
+    pre = _normalize_preprocessing_snapshot(
+        {
+            "factor_nan_policy": factor_nan_policy,
+            "label_nan_policy": label_nan_policy,
+            "winsorize_method": winsorize_method,
+            "standardize": standardize,
+            "min_samples_per_day": min_samples_per_day,
+        }
+    )
     params = {
         "factor_name": str(factor_name),
         "label_name": str(label_name),
         "start_date": str(start_date),
         "end_date": str(end_date),
         "n_quantiles": int(n_quantiles),
-        "min_samples_per_day": int(min_samples_per_day),
+        "factor_nan_policy": str(pre["factor_nan_policy"]),
+        "label_nan_policy": str(pre["label_nan_policy"]),
+        "winsorize_method": str(pre["winsorize_method"]),
+        "standardize": bool(pre["standardize"]),
+        "min_samples_per_day": int(pre["min_samples_per_day"]),
     }
     out_dir = (
         Path(str(artifacts_root))
@@ -240,16 +388,85 @@ def _submit_single_eval_task(
         str(label_name),
         "--quantiles",
         str(int(n_quantiles)),
+        "--factor-nan-policy",
+        str(pre["factor_nan_policy"]),
+        "--label-nan-policy",
+        str(pre["label_nan_policy"]),
+        "--winsorize-method",
+        str(pre["winsorize_method"]),
         "--min-samples-per-day",
-        str(int(min_samples_per_day)),
+        str(int(pre["min_samples_per_day"])),
         "--out-dir",
         str(out_dir),
     ]
+    if not bool(pre["standardize"]):
+        command.append("--no-standardize")
+    return {
+        "task_type": "single_eval",
+        "params": params,
+        "command": command,
+        "artifact_path": str((out_dir / "done.marker").resolve()),
+        "script_path": str((REPO_ROOT / "scripts" / "evaluate_factor.py").resolve()),
+        "out_dir": str(out_dir.resolve()),
+    }
+
+
+def _render_task_submit_preview(
+    *,
+    title: str,
+    task_type: str,
+    params: dict[str, object],
+    script_path: str,
+    out_dir: str,
+) -> None:
+    st.markdown(f"**{title}**")
+    st.code(
+        "\n".join(
+            [
+                f"task_type: {task_type}",
+                f"script: {script_path}",
+                f"out_dir: {out_dir}",
+                f"params: {params}",
+            ]
+        )
+    )
+
+
+def _submit_single_eval_task(
+    center: TaskCenter,
+    *,
+    factor_name: str,
+    label_name: str,
+    start_date: str,
+    end_date: str,
+    n_quantiles: int,
+    artifacts_root: str,
+    factor_nan_policy: str = "cross_section_median",
+    label_nan_policy: str = "drop",
+    winsorize_method: str = "mad",
+    standardize: bool = True,
+    min_samples_per_day: int = 30,
+    allow_reuse: bool = True,
+) -> tuple[dict[str, object], str | None]:
+    plan = _build_single_eval_task_plan(
+        factor_name=str(factor_name),
+        label_name=str(label_name),
+        start_date=str(start_date),
+        end_date=str(end_date),
+        n_quantiles=int(n_quantiles),
+        artifacts_root=str(artifacts_root),
+        factor_nan_policy=str(factor_nan_policy),
+        label_nan_policy=str(label_nan_policy),
+        winsorize_method=str(winsorize_method),
+        standardize=bool(standardize),
+        min_samples_per_day=int(min_samples_per_day),
+    )
     return center.submit_task(
-        task_type="single_eval",
-        params=params,
-        command=command,
-        artifact_path=str((out_dir / "summary.json").resolve()),
+        task_type=str(plan["task_type"]),
+        params=dict(plan["params"]) if isinstance(plan["params"], dict) else {},
+        command=[str(x) for x in plan["command"]] if isinstance(plan["command"], list) else [],
+        artifact_path=str(plan["artifact_path"]),
+        allow_reuse=bool(allow_reuse),
     )
 
 
@@ -417,11 +634,11 @@ def _submit_topk_backtest_task(
         task_type="topk_backtest",
         params=params,
         command=command,
-        artifact_path=str((out_dir / "summary.json").resolve()),
+        artifact_path=str((out_dir / "done.marker").resolve()),
     )
 
 
-def _render_task_center(center: TaskCenter) -> None:
+def _render_task_center(center: TaskCenter, *, selected_task_id: str | None = None) -> None:
     st.subheader("任务中心")
     ctl1, ctl2 = st.columns(2)
     max_c = int(ctl1.number_input("并发上限", min_value=1, max_value=8, value=int(center.max_concurrent), step=1))
@@ -453,8 +670,12 @@ def _render_task_center(center: TaskCenter) -> None:
     options = [str(r.get("task_id", "")) for r in rows if str(r.get("task_id", ""))]
     if not options:
         return
-    selected_task_id = st.selectbox("查看任务详情", options=options, index=0)
-    task = center.get_task(selected_task_id)
+    selected_id = str(selected_task_id or "")
+    selected_index = options.index(selected_id) if selected_id in options else 0
+    selected_task_id_now = st.selectbox("查看任务详情", options=options, index=selected_index)
+    if str(st.query_params.get("task_id", "")) != str(selected_task_id_now):
+        st.query_params["task_id"] = str(selected_task_id_now)
+    task = center.get_task(selected_task_id_now)
     if not isinstance(task, dict):
         return
     detail_df = pd.DataFrame(
@@ -466,9 +687,9 @@ def _render_task_center(center: TaskCenter) -> None:
     )
     st.dataframe(detail_df, use_container_width=True, hide_index=True)
     st.markdown("**最近日志**")
-    st.code(center.read_task_log(selected_task_id, max_lines=120) or "(empty)")
+    st.code(center.read_task_log(selected_task_id_now, max_lines=120) or "(empty)")
     if st.button("重试该任务"):
-        retried = center.retry_task(selected_task_id)
+        retried = center.retry_task(selected_task_id_now)
         if isinstance(retried, dict):
             st.info(f"已创建重试任务: {retried.get('task_id')}")
             center.tick()
@@ -717,7 +938,12 @@ def main() -> None:
         f"backtests={stats.get('backtest_count', 0)} | "
         f"index_generated_at={index.get('generated_at_utc', '')}"
     )
-    page = st.selectbox("页面", options=["总览与详情", "多因子比较", "高级分析", "任务中心"], index=0)
+    page_options = ["总览与详情", "多因子比较", "高级分析", "任务中心"]
+    page_query = _query_param_page()
+    page_default_index = page_options.index(page_query) if page_query in page_options else 0
+    page = st.selectbox("页面", options=page_options, index=page_default_index)
+    if str(st.query_params.get("page", "")) != str(page):
+        st.query_params["page"] = str(page)
     if page == "多因子比较":
         rows = index.get("factor_results", [])
         if not isinstance(rows, list):
@@ -731,7 +957,7 @@ def main() -> None:
         _render_advanced_analysis(index, [r for r in rows if isinstance(r, dict)])
         return
     if page == "任务中心":
-        _render_task_center(task_center)
+        _render_task_center(task_center, selected_task_id=_query_param_task_id())
         return
 
     latest = latest_factor_results(index)
@@ -908,6 +1134,159 @@ def main() -> None:
                 st.info(f"已创建 coverage 任务: {task.get('task_id')}")
             task_center.tick()
 
+    st.markdown("**新建单因子评估任务**")
+    new_task_context = build_task_param_context(
+        preferred_start_date=str(batch_start or ""),
+        preferred_end_date=str(batch_end or ""),
+    )
+    new_task_factors = [str(x) for x in new_task_context.get("available_factors", []) if str(x)]
+    new_task_labels = [str(x) for x in new_task_context.get("available_labels", []) if str(x)]
+    if not new_task_factors:
+        new_task_factors = ["<资源不可用>"]
+    if not new_task_labels:
+        new_task_labels = ["<资源不可用>"]
+    new_default_nq = int(new_task_context.get("default_n_quantiles", 10) or 10)
+    new_default_start = pd.to_datetime(str(new_task_context.get("default_start_date", "")), errors="coerce")
+    new_default_end = pd.to_datetime(str(new_task_context.get("default_end_date", "")), errors="coerce")
+    create_pre_hash_options = sorted(
+        {
+            str(r.get("preprocessing_hash", ""))
+            for r in all_rows
+            if isinstance(r, dict) and str(r.get("preprocessing_hash", ""))
+        }
+    )
+    if create_pre_hash_options:
+        create_pre_hash_options = ["any"] + create_pre_hash_options
+    else:
+        create_pre_hash_options = ["any"]
+    create_cols = st.columns(5)
+    create_factor = create_cols[0].selectbox("新建任务: 因子", options=new_task_factors, index=0)
+    create_label = create_cols[1].selectbox("新建任务: 标签", options=new_task_labels, index=0)
+    create_nq = int(create_cols[2].number_input("新建任务: 分组数", min_value=2, value=max(2, new_default_nq), step=1))
+    create_pre_hash = create_cols[3].selectbox("新建任务: 预处理Hash", options=create_pre_hash_options, index=0)
+    create_date_range = create_cols[4].date_input(
+        "新建任务: 时间区间",
+        value=(
+            new_default_start.date() if pd.notna(new_default_start) else pd.Timestamp("2025-01-01").date(),
+            new_default_end.date() if pd.notna(new_default_end) else pd.Timestamp("2025-12-31").date(),
+        ),
+    )
+    create_start = (
+        str(create_date_range[0]) if isinstance(create_date_range, tuple) and len(create_date_range) == 2 else str(batch_start or "")
+    )
+    create_end = (
+        str(create_date_range[1]) if isinstance(create_date_range, tuple) and len(create_date_range) == 2 else str(batch_end or "")
+    )
+    base_rows = [r for r in all_rows if isinstance(r, dict)]
+    create_pre_snapshot, create_pre_error = _resolve_preprocessing_snapshot_for_submit(
+        base_rows,
+        preprocessing_hash=str(create_pre_hash),
+    )
+    if not isinstance(create_pre_snapshot, dict):
+        create_pre_snapshot = _normalize_preprocessing_snapshot({})
+    create_errors = validate_task_params(
+        new_task_context,
+        factor_name=str(create_factor),
+        label_name=str(create_label),
+        start_date=str(create_start),
+        end_date=str(create_end),
+        n_quantiles=int(create_nq),
+    )
+    if create_pre_error:
+        create_errors = list(create_errors) + [str(create_pre_error)]
+    create_plan = _build_single_eval_task_plan(
+        factor_name=str(create_factor),
+        label_name=str(create_label),
+        start_date=str(create_start),
+        end_date=str(create_end),
+        n_quantiles=int(create_nq),
+        artifacts_root=artifacts_root,
+        factor_nan_policy=str(create_pre_snapshot["factor_nan_policy"]),
+        label_nan_policy=str(create_pre_snapshot["label_nan_policy"]),
+        winsorize_method=str(create_pre_snapshot["winsorize_method"]),
+        standardize=bool(create_pre_snapshot["standardize"]),
+        min_samples_per_day=int(create_pre_snapshot["min_samples_per_day"]),
+    )
+    _render_task_submit_preview(
+        title="提交前确认（新建单因子任务）",
+        task_type=str(create_plan["task_type"]),
+        params=dict(create_plan["params"]) if isinstance(create_plan["params"], dict) else {},
+        script_path=str(create_plan["script_path"]),
+        out_dir=str(create_plan["out_dir"]),
+    )
+    if create_errors:
+        st.warning("新建任务参数校验失败。")
+        st.code("\n".join([f"- {x}" for x in create_errors]))
+    matched_create: list[dict[str, object]] = []
+    if str(create_pre_hash) != "any":
+        matched_create = find_matching_results(
+            base_rows,
+            factor_name=str(create_factor),
+            label_name=str(create_label),
+            n_quantiles=int(create_nq),
+            start_date=str(create_start),
+            end_date=str(create_end),
+            preprocessing_hash=str(create_pre_hash),
+        )
+    if matched_create:
+        latest_match = matched_create[0]
+        st.info(f"命中已有成功结果: {latest_match.get('result_id')}")
+        if st.button("查看命中结果（新建入口）"):
+            st.query_params["result_id"] = str(latest_match.get("result_id", ""))
+        if st.button("重新运行该参数（新建入口）"):
+            if not _row_preprocessing_complete(latest_match):
+                st.warning("命中结果为 legacy 预处理上下文，无法无损复跑。请先选择非 legacy 结果。")
+            else:
+                latest_snapshot_raw = latest_match.get("preprocessing_snapshot")
+                latest_snapshot = _normalize_preprocessing_snapshot(
+                    dict(latest_snapshot_raw) if isinstance(latest_snapshot_raw, dict) and latest_snapshot_raw else create_pre_snapshot
+                )
+                task, reused = _submit_single_eval_task(
+                    task_center,
+                    factor_name=str(create_factor),
+                    label_name=str(create_label),
+                    start_date=str(create_start),
+                    end_date=str(create_end),
+                    n_quantiles=int(create_nq),
+                    artifacts_root=artifacts_root,
+                    factor_nan_policy=str(latest_snapshot["factor_nan_policy"]),
+                    label_nan_policy=str(latest_snapshot["label_nan_policy"]),
+                    winsorize_method=str(latest_snapshot["winsorize_method"]),
+                    standardize=bool(latest_snapshot["standardize"]),
+                    min_samples_per_day=int(latest_snapshot["min_samples_per_day"]),
+                    allow_reuse=False,
+                )
+                st.info(f"已创建重新运行任务: {task.get('task_id')}")
+                task_center.tick()
+                _redirect_to_task_center(task.get("task_id"))
+    else:
+        if st.button("提交新建单因子任务"):
+            if create_errors:
+                st.warning("新建任务参数校验失败。")
+            else:
+                task, reused = _submit_single_eval_task(
+                    task_center,
+                    factor_name=str(create_factor),
+                    label_name=str(create_label),
+                    start_date=str(create_start),
+                    end_date=str(create_end),
+                    n_quantiles=int(create_nq),
+                    artifacts_root=artifacts_root,
+                    factor_nan_policy=str(create_pre_snapshot["factor_nan_policy"]),
+                    label_nan_policy=str(create_pre_snapshot["label_nan_policy"]),
+                    winsorize_method=str(create_pre_snapshot["winsorize_method"]),
+                    standardize=bool(create_pre_snapshot["standardize"]),
+                    min_samples_per_day=int(create_pre_snapshot["min_samples_per_day"]),
+                )
+                if reused == "running":
+                    st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
+                elif reused == "success":
+                    st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+                else:
+                    st.info(f"已创建评估任务: {task.get('task_id')}")
+                task_center.tick()
+                _redirect_to_task_center(task.get("task_id"))
+
     def _gray_low_coverage(row: pd.Series) -> list[str]:
         if bool(row.get("low_coverage", False)) and low_coverage_mode == "gray":
             return ["background-color: #f2f2f2; color: #666666"] * len(row)
@@ -1007,6 +1386,15 @@ def main() -> None:
     default_label = str(selected.get("label_name", ""))
     default_nq = int(selected.get("n_quantiles", 0) or 0)
     default_pre_hash = str(selected.get("preprocessing_hash", ""))
+    selected_min_samples_per_day = (
+        int(selected.get("summary_metrics", {}).get("min_samples_per_day", 30) or 30)
+        if isinstance(selected.get("summary_metrics", {}), dict)
+        else 30
+    )
+    selected_pre_snapshot = _normalize_preprocessing_snapshot(
+        dict(selected.get("preprocessing_snapshot", {})) if isinstance(selected.get("preprocessing_snapshot", {}), dict) else {}
+    )
+    selected_pre_snapshot["min_samples_per_day"] = int(selected_min_samples_per_day)
     task_factor_options = [str(x) for x in task_param_context.get("available_factors", []) if str(x)]
     task_label_options = [str(x) for x in task_param_context.get("available_labels", []) if str(x)]
     task_context_reasons = [str(x) for x in task_param_context.get("empty_reasons", []) if str(x)]
@@ -1072,6 +1460,13 @@ def main() -> None:
             str(chosen_end) != str(selected.get("end_date", "")),
         ]
     )
+    chosen_pre_snapshot, chosen_pre_error = _resolve_preprocessing_snapshot_for_submit(
+        param_scope_rows,
+        preprocessing_hash=str(chosen_pre_hash),
+        fallback_snapshot=selected_pre_snapshot,
+    )
+    if not isinstance(chosen_pre_snapshot, dict):
+        chosen_pre_snapshot = _normalize_preprocessing_snapshot(selected_pre_snapshot)
     if params_changed:
         validate_errors = validate_task_params(
             task_param_context,
@@ -1081,10 +1476,32 @@ def main() -> None:
             end_date=str(chosen_end),
             n_quantiles=int(chosen_nq),
         )
+        if chosen_pre_error:
+            validate_errors = list(validate_errors) + [str(chosen_pre_error)]
         if validate_errors:
             st.warning("任务参数校验失败，无法提交。")
             st.code("\n".join([f"- {x}" for x in validate_errors]))
         else:
+            changed_plan = _build_single_eval_task_plan(
+                factor_name=str(chosen_factor),
+                label_name=str(chosen_label),
+                start_date=str(chosen_start),
+                end_date=str(chosen_end),
+                n_quantiles=int(chosen_nq),
+                artifacts_root=artifacts_root,
+                factor_nan_policy=str(chosen_pre_snapshot["factor_nan_policy"]),
+                label_nan_policy=str(chosen_pre_snapshot["label_nan_policy"]),
+                winsorize_method=str(chosen_pre_snapshot["winsorize_method"]),
+                standardize=bool(chosen_pre_snapshot["standardize"]),
+                min_samples_per_day=int(chosen_pre_snapshot["min_samples_per_day"]),
+            )
+            _render_task_submit_preview(
+                title="提交前确认（详情参数）",
+                task_type=str(changed_plan["task_type"]),
+                params=dict(changed_plan["params"]) if isinstance(changed_plan["params"], dict) else {},
+                script_path=str(changed_plan["script_path"]),
+                out_dir=str(changed_plan["out_dir"]),
+            )
             matched = find_matching_results(
                 param_scope_rows,
                 factor_name=chosen_factor,
@@ -1093,18 +1510,9 @@ def main() -> None:
                 start_date=chosen_start,
                 end_date=chosen_end,
                 preprocessing_hash=chosen_pre_hash,
-            )
+            ) if str(chosen_pre_hash) != "any" else []
             if not matched:
                 st.warning("未找到匹配参数结果。")
-                st.code(
-                    build_missing_result_hint(
-                        factor_name=chosen_factor,
-                        label_name=chosen_label,
-                        start_date=chosen_start,
-                        end_date=chosen_end,
-                        n_quantiles=chosen_nq,
-                    )
-                )
                 if st.button("创建评估任务（当前参数）"):
                     task, reused = _submit_single_eval_task(
                         task_center,
@@ -1114,6 +1522,11 @@ def main() -> None:
                         end_date=chosen_end,
                         n_quantiles=int(chosen_nq),
                         artifacts_root=artifacts_root,
+                        factor_nan_policy=str(chosen_pre_snapshot["factor_nan_policy"]),
+                        label_nan_policy=str(chosen_pre_snapshot["label_nan_policy"]),
+                        winsorize_method=str(chosen_pre_snapshot["winsorize_method"]),
+                        standardize=bool(chosen_pre_snapshot["standardize"]),
+                        min_samples_per_day=int(chosen_pre_snapshot["min_samples_per_day"]),
                     )
                     if reused == "running":
                         st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
@@ -1122,14 +1535,47 @@ def main() -> None:
                     else:
                         st.info(f"已创建评估任务: {task.get('task_id')}")
                     task_center.tick()
+                    _redirect_to_task_center(task.get("task_id"))
             else:
-                current_id = str(selected.get("result_id", ""))
-                selected = next((r for r in matched if str(r.get("result_id", "")) == current_id), matched[0])
-                selected_result_id = str(selected.get("result_id", selected_result_id))
-                if str(st.query_params.get("result_id", "")) != str(selected_result_id):
-                    st.query_params["result_id"] = str(selected_result_id)
+                matched_latest = matched[0]
+                st.info(f"命中已有结果: {matched_latest.get('result_id')}")
+                if st.button("查看已有结果（当前参数）"):
+                    selected_result_id = str(matched_latest.get("result_id", selected_result_id))
+                    if str(st.query_params.get("result_id", "")) != str(selected_result_id):
+                        st.query_params["result_id"] = str(selected_result_id)
+                if st.button("重新运行（当前参数）"):
+                    rerun_snapshot_raw = matched_latest.get("preprocessing_snapshot")
+                    if not _row_preprocessing_complete(matched_latest):
+                        st.warning("命中结果为 legacy 预处理上下文，无法无损复跑。请先选择非 legacy 结果。")
+                        rerun_snapshot = None
+                    else:
+                        rerun_snapshot = _normalize_preprocessing_snapshot(
+                            dict(rerun_snapshot_raw) if isinstance(rerun_snapshot_raw, dict) and rerun_snapshot_raw else chosen_pre_snapshot
+                        )
+                    if rerun_snapshot is not None:
+                        task, _reused = _submit_single_eval_task(
+                            task_center,
+                            factor_name=str(chosen_factor),
+                            label_name=str(chosen_label),
+                            start_date=str(chosen_start),
+                            end_date=str(chosen_end),
+                            n_quantiles=int(chosen_nq),
+                            artifacts_root=artifacts_root,
+                            factor_nan_policy=str(rerun_snapshot["factor_nan_policy"]),
+                            label_nan_policy=str(rerun_snapshot["label_nan_policy"]),
+                            winsorize_method=str(rerun_snapshot["winsorize_method"]),
+                            standardize=bool(rerun_snapshot["standardize"]),
+                            min_samples_per_day=int(rerun_snapshot["min_samples_per_day"]),
+                            allow_reuse=False,
+                        )
+                        st.info(f"已创建重新运行任务: {task.get('task_id')}")
+                        task_center.tick()
+                        _redirect_to_task_center(task.get("task_id"))
 
     if st.button("发起单因子评估（当前详情参数）"):
+        if not _row_preprocessing_complete(selected):
+            st.warning("当前结果为 legacy 预处理上下文，缺少完整快照，无法无损复跑。")
+            return
         selected_validate_errors = validate_task_params(
             task_param_context,
             factor_name=str(selected.get("factor_name", "")),
@@ -1150,9 +1596,11 @@ def main() -> None:
                 end_date=str(selected.get("end_date", "")),
                 n_quantiles=int(selected.get("n_quantiles", 0) or 10),
                 artifacts_root=artifacts_root,
-                min_samples_per_day=int(selected.get("summary_metrics", {}).get("min_samples_per_day", 30) or 30)
-                if isinstance(selected.get("summary_metrics", {}), dict)
-                else 30,
+                factor_nan_policy=str(selected_pre_snapshot["factor_nan_policy"]),
+                label_nan_policy=str(selected_pre_snapshot["label_nan_policy"]),
+                winsorize_method=str(selected_pre_snapshot["winsorize_method"]),
+                standardize=bool(selected_pre_snapshot["standardize"]),
+                min_samples_per_day=int(selected_pre_snapshot["min_samples_per_day"]),
             )
             if reused == "running":
                 st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
@@ -1161,6 +1609,7 @@ def main() -> None:
             else:
                 st.info(f"已创建评估任务: {task.get('task_id')}")
             task_center.tick()
+            _redirect_to_task_center(task.get("task_id"))
 
     cols = st.columns(4)
     cols[0].metric("Factor", str(selected.get("factor_name", "")))

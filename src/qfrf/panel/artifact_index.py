@@ -83,10 +83,14 @@ def _discover_coverage_reports(artifacts_root: Path) -> list[dict[str, Any]]:
 
 def _discover_backtests(artifacts_root: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    required_files = ("done.marker", "summary.json", "equity_curve.parquet", "trades.parquet", "positions.parquet")
     for dirpath, _, filenames in _safe_walk(artifacts_root):
         if "summary.json" not in filenames:
             continue
-        summary_path = Path(dirpath) / "summary.json"
+        base = Path(dirpath)
+        if any(not (base / name).exists() for name in required_files):
+            continue
+        summary_path = base / "summary.json"
         payload = _safe_read_json(summary_path)
         if not isinstance(payload, dict):
             continue
@@ -103,15 +107,10 @@ def _discover_backtests(artifacts_root: Path) -> list[dict[str, Any]]:
                 "k": payload.get("k"),
                 "rebalance_freq": payload.get("rebalance_freq"),
                 "summary_path": str(summary_path.resolve()),
-                "equity_curve_path": str((Path(dirpath) / "equity_curve.parquet").resolve())
-                if (Path(dirpath) / "equity_curve.parquet").exists()
-                else "",
-                "trades_path": str((Path(dirpath) / "trades.parquet").resolve())
-                if (Path(dirpath) / "trades.parquet").exists()
-                else "",
-                "positions_path": str((Path(dirpath) / "positions.parquet").resolve())
-                if (Path(dirpath) / "positions.parquet").exists()
-                else "",
+                "equity_curve_path": str((base / "equity_curve.parquet").resolve()),
+                "trades_path": str((base / "trades.parquet").resolve()),
+                "positions_path": str((base / "positions.parquet").resolve()),
+                "done_marker_path": str((base / "done.marker").resolve()) if (base / "done.marker").exists() else "",
                 "generated_at": _to_iso_utc_from_timestamp(summary_path.stat().st_mtime),
             }
         )
@@ -132,6 +131,7 @@ def _preprocessing_hash(snapshot: dict[str, Any]) -> str:
 def _discover_factor_results(artifacts_root: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     required_files = {
+        "done_marker": "done.marker",
         "daily_ic_parquet": "daily_ic.parquet",
         "rolling_ic_parquet": "rolling_ic.parquet",
         "daily_quantile_returns_parquet": "daily_quantile_returns.parquet",
@@ -149,6 +149,8 @@ def _discover_factor_results(artifacts_root: Path) -> list[dict[str, Any]]:
         if "factor_name" not in summary or "label_name" not in summary:
             continue
         if any(not (base / name).exists() for name in required_files.values()):
+            continue
+        if not (base / "report.md").exists():
             continue
 
         preprocessing_snapshot, has_complete_preprocessing = _preprocessing_snapshot(summary)
@@ -298,6 +300,7 @@ def _normalize_factor_result_record(row: dict[str, Any]) -> dict[str, Any]:
     artifact_paths = {
         "summary_json": str(paths.get("summary_json", row.get("summary_json", ""))),
         "report_md": str(paths.get("report_md", row.get("report_md", ""))),
+        "done_marker": str(paths.get("done_marker", row.get("done_marker", ""))),
         "daily_ic_parquet": str(paths.get("daily_ic_parquet", row.get("daily_ic_parquet", ""))),
         "rolling_ic_parquet": str(paths.get("rolling_ic_parquet", row.get("rolling_ic_parquet", ""))),
         "daily_quantile_returns_parquet": str(
