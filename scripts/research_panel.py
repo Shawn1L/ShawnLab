@@ -112,6 +112,19 @@ def _coerce_bool_like(value: object, *, default: bool) -> bool:
     return bool(default)
 
 
+def _coerce_positive_int_like(value: object, *, default: int, min_value: int = 1) -> int:
+    num = pd.to_numeric(value, errors="coerce")
+    if pd.isna(num):
+        return int(max(min_value, int(default)))
+    try:
+        out = int(num)
+    except Exception:
+        return int(max(min_value, int(default)))
+    if out < int(min_value):
+        return int(max(min_value, int(default)))
+    return int(out)
+
+
 def _normalize_preprocessing_snapshot(snapshot: dict[str, object] | None = None) -> dict[str, object]:
     raw = dict(snapshot or {})
     factor_nan_policy = str(raw.get("factor_nan_policy", _DEFAULT_PREPROCESSING["factor_nan_policy"]) or "cross_section_median")
@@ -119,13 +132,17 @@ def _normalize_preprocessing_snapshot(snapshot: dict[str, object] | None = None)
     winsorize_method_raw = raw.get("winsorize_method", _DEFAULT_PREPROCESSING["winsorize_method"])
     winsorize_method = "none" if winsorize_method_raw in {None, "", "none"} else str(winsorize_method_raw)
     standardize = _coerce_bool_like(raw.get("standardize", _DEFAULT_PREPROCESSING["standardize"]), default=True)
-    min_samples_per_day = int(raw.get("min_samples_per_day", _DEFAULT_PREPROCESSING["min_samples_per_day"]) or 30)
+    min_samples_per_day = _coerce_positive_int_like(
+        raw.get("min_samples_per_day", _DEFAULT_PREPROCESSING["min_samples_per_day"]),
+        default=int(_DEFAULT_PREPROCESSING["min_samples_per_day"]),
+        min_value=1,
+    )
     return {
         "factor_nan_policy": factor_nan_policy,
         "label_nan_policy": label_nan_policy,
         "winsorize_method": winsorize_method,
         "standardize": standardize,
-        "min_samples_per_day": max(1, int(min_samples_per_day)),
+        "min_samples_per_day": int(min_samples_per_day),
     }
 
 
@@ -468,6 +485,43 @@ def _submit_single_eval_task(
         artifact_path=str(plan["artifact_path"]),
         allow_reuse=bool(allow_reuse),
     )
+
+
+def _notify_task_submission(
+    *,
+    center: TaskCenter,
+    task: dict[str, object],
+    reused: str | None,
+    created_message: str,
+    redirect_to_task_center: bool = True,
+) -> None:
+    if reused == "running":
+        st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
+    elif reused == "success":
+        st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
+    else:
+        st.info(f"{created_message}: {task.get('task_id')}")
+    center.tick()
+    if redirect_to_task_center:
+        _redirect_to_task_center(task.get("task_id"))
+
+
+def _submit_single_eval_task_and_notify(
+    center: TaskCenter,
+    *,
+    created_message: str = "已创建评估任务",
+    redirect_to_task_center: bool = True,
+    **kwargs,
+) -> tuple[dict[str, object], str | None]:
+    task, reused = _submit_single_eval_task(center, **kwargs)
+    _notify_task_submission(
+        center=center,
+        task=task,
+        reused=reused,
+        created_message=created_message,
+        redirect_to_task_center=redirect_to_task_center,
+    )
+    return task, reused
 
 
 def _submit_batch_eval_task(
@@ -1241,7 +1295,7 @@ def main() -> None:
                 latest_snapshot = _normalize_preprocessing_snapshot(
                     dict(latest_snapshot_raw) if isinstance(latest_snapshot_raw, dict) and latest_snapshot_raw else create_pre_snapshot
                 )
-                task, reused = _submit_single_eval_task(
+                _submit_single_eval_task_and_notify(
                     task_center,
                     factor_name=str(create_factor),
                     label_name=str(create_label),
@@ -1255,16 +1309,14 @@ def main() -> None:
                     standardize=bool(latest_snapshot["standardize"]),
                     min_samples_per_day=int(latest_snapshot["min_samples_per_day"]),
                     allow_reuse=False,
+                    created_message="已创建重新运行任务",
                 )
-                st.info(f"已创建重新运行任务: {task.get('task_id')}")
-                task_center.tick()
-                _redirect_to_task_center(task.get("task_id"))
     else:
         if st.button("提交新建单因子任务"):
             if create_errors:
                 st.warning("新建任务参数校验失败。")
             else:
-                task, reused = _submit_single_eval_task(
+                _submit_single_eval_task_and_notify(
                     task_center,
                     factor_name=str(create_factor),
                     label_name=str(create_label),
@@ -1278,14 +1330,6 @@ def main() -> None:
                     standardize=bool(create_pre_snapshot["standardize"]),
                     min_samples_per_day=int(create_pre_snapshot["min_samples_per_day"]),
                 )
-                if reused == "running":
-                    st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
-                elif reused == "success":
-                    st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
-                else:
-                    st.info(f"已创建评估任务: {task.get('task_id')}")
-                task_center.tick()
-                _redirect_to_task_center(task.get("task_id"))
 
     def _gray_low_coverage(row: pd.Series) -> list[str]:
         if bool(row.get("low_coverage", False)) and low_coverage_mode == "gray":
@@ -1387,7 +1431,11 @@ def main() -> None:
     default_nq = int(selected.get("n_quantiles", 0) or 0)
     default_pre_hash = str(selected.get("preprocessing_hash", ""))
     selected_min_samples_per_day = (
-        int(selected.get("summary_metrics", {}).get("min_samples_per_day", 30) or 30)
+        _coerce_positive_int_like(
+            selected.get("summary_metrics", {}).get("min_samples_per_day", 30),
+            default=30,
+            min_value=1,
+        )
         if isinstance(selected.get("summary_metrics", {}), dict)
         else 30
     )
@@ -1514,7 +1562,7 @@ def main() -> None:
             if not matched:
                 st.warning("未找到匹配参数结果。")
                 if st.button("创建评估任务（当前参数）"):
-                    task, reused = _submit_single_eval_task(
+                    _submit_single_eval_task_and_notify(
                         task_center,
                         factor_name=chosen_factor,
                         label_name=chosen_label,
@@ -1528,14 +1576,6 @@ def main() -> None:
                         standardize=bool(chosen_pre_snapshot["standardize"]),
                         min_samples_per_day=int(chosen_pre_snapshot["min_samples_per_day"]),
                     )
-                    if reused == "running":
-                        st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
-                    elif reused == "success":
-                        st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
-                    else:
-                        st.info(f"已创建评估任务: {task.get('task_id')}")
-                    task_center.tick()
-                    _redirect_to_task_center(task.get("task_id"))
             else:
                 matched_latest = matched[0]
                 st.info(f"命中已有结果: {matched_latest.get('result_id')}")
@@ -1553,7 +1593,7 @@ def main() -> None:
                             dict(rerun_snapshot_raw) if isinstance(rerun_snapshot_raw, dict) and rerun_snapshot_raw else chosen_pre_snapshot
                         )
                     if rerun_snapshot is not None:
-                        task, _reused = _submit_single_eval_task(
+                        _submit_single_eval_task_and_notify(
                             task_center,
                             factor_name=str(chosen_factor),
                             label_name=str(chosen_label),
@@ -1567,10 +1607,8 @@ def main() -> None:
                             standardize=bool(rerun_snapshot["standardize"]),
                             min_samples_per_day=int(rerun_snapshot["min_samples_per_day"]),
                             allow_reuse=False,
+                            created_message="已创建重新运行任务",
                         )
-                        st.info(f"已创建重新运行任务: {task.get('task_id')}")
-                        task_center.tick()
-                        _redirect_to_task_center(task.get("task_id"))
 
     if st.button("发起单因子评估（当前详情参数）"):
         if not _row_preprocessing_complete(selected):
@@ -1588,7 +1626,7 @@ def main() -> None:
             st.warning("任务参数校验失败，无法提交。")
             st.code("\n".join([f"- {x}" for x in selected_validate_errors]))
         else:
-            task, reused = _submit_single_eval_task(
+            _submit_single_eval_task_and_notify(
                 task_center,
                 factor_name=str(selected.get("factor_name", "")),
                 label_name=str(selected.get("label_name", "")),
@@ -1602,14 +1640,6 @@ def main() -> None:
                 standardize=bool(selected_pre_snapshot["standardize"]),
                 min_samples_per_day=int(selected_pre_snapshot["min_samples_per_day"]),
             )
-            if reused == "running":
-                st.info(f"命中运行中任务，已复用: {task.get('task_id')}")
-            elif reused == "success":
-                st.info(f"命中成功结果，已复用任务: {task.get('task_id')}")
-            else:
-                st.info(f"已创建评估任务: {task.get('task_id')}")
-            task_center.tick()
-            _redirect_to_task_center(task.get("task_id"))
 
     cols = st.columns(4)
     cols[0].metric("Factor", str(selected.get("factor_name", "")))
@@ -1864,6 +1894,14 @@ def main() -> None:
             st.info("所选回测缺少 equity_curve 数据。")
         else:
             st.line_chart(bt_wide.set_index("trade_date"))
+
+    show_detail_artifacts = True
+    toggle_fn = getattr(st, "toggle", None)
+    if callable(toggle_fn):
+        show_detail_artifacts = bool(toggle_fn("加载详情图表与明细产物", value=False))
+    if not show_detail_artifacts:
+        st.info("详情图表按需加载。开启“加载详情图表与明细产物”后再读取 parquet。")
+        return
 
     artifacts = load_detail_artifacts(selected)
     daily_ic_df = build_daily_ic_chart_df(artifacts["daily_ic"])

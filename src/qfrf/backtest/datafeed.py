@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import warnings
 
 import pandas as pd
 
@@ -112,6 +113,15 @@ class BacktestDataFeed:
             )
             return {str(x) for x in symbols}
         except Exception:
+            warnings.warn(
+                "BacktestDataFeed.get_universe fallback enabled (MySQL unavailable).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            if int(min_history) > 1:
+                raise RuntimeError(
+                    "MySQL unavailable and local fallback cannot guarantee min_history > 1 consistency."
+                )
             # Fallback for environments without MySQL: apply only same-day tradable filters.
             snapshot = self.get_snapshot(date_str)
             if snapshot.empty:

@@ -67,27 +67,34 @@ def _common_calendar_df(conn) -> pd.DataFrame:
     return pd.read_sql_query(sql, conn, params={"benchmark_code": benchmark_code})
 
 
-def _resolve_trade_date(conn, date, mode: str) -> str:
-    date_str = _to_date_str(date)
-    if mode == "assume_trading":
-        return date_str
-    calendar = _common_calendar_df(conn)
+@lru_cache(maxsize=1)
+def _common_calendar_index_cached() -> pd.DatetimeIndex:
+    with _engine().connect() as conn:
+        calendar = _common_calendar_df(conn)
     if calendar.empty:
         raise ValueError("Common calendar is empty")
-
     cal_dates = pd.to_datetime(calendar["date"], errors="coerce").dropna()
     if cal_dates.empty:
         raise ValueError("Common calendar has no valid date")
+    return pd.DatetimeIndex(cal_dates).sort_values().unique()
+
+
+def _resolve_trade_date(_conn, date, mode: str) -> str:
+    date_str = _to_date_str(date)
+    if mode == "assume_trading":
+        return date_str
+    cal_dates = _common_calendar_index_cached()
 
     date_ts = pd.to_datetime(date_str)
-    if date_ts in set(cal_dates):
+    pos = int(cal_dates.searchsorted(date_ts, side="left"))
+    if 0 <= pos < len(cal_dates) and pd.Timestamp(cal_dates[pos]) == pd.Timestamp(date_ts):
         return date_str
 
     if mode == "previous":
-        prev = cal_dates[cal_dates <= date_ts]
-        if prev.empty:
+        prev_pos = int(cal_dates.searchsorted(date_ts, side="right")) - 1
+        if prev_pos < 0:
             raise ValueError(f"Date before first trading day: {date_str}")
-        return pd.Timestamp(prev.max()).strftime("%Y-%m-%d")
+        return pd.Timestamp(cal_dates[prev_pos]).strftime("%Y-%m-%d")
 
     raise ValueError(f"Non-trading date: {date_str}")
 

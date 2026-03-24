@@ -244,6 +244,7 @@ def build_factors_for_range(
             require_trading=require_trading,
             mode="error",
             merge_existing=merge_existing,
+            calendar=calendar,
         )
         built += 1
 

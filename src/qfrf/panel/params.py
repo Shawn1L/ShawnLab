@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -46,38 +47,66 @@ def _list_partition_dates(root: str | Path) -> list[str]:
     return sorted(set(out))
 
 
-def _discover_columns(root: str | Path, partition_dates: list[str]) -> list[str]:
-    if not partition_dates:
-        return []
+def _partition_snapshot(root: str | Path) -> tuple[list[str], int]:
+    dates = _list_partition_dates(root)
+    latest_mtime_ns = 0
+    base = Path(root)
+    for trade_date in dates:
+        path = base / f"date={trade_date}" / "part-00000.parquet"
+        try:
+            latest_mtime_ns = max(latest_mtime_ns, int(path.stat().st_mtime_ns))
+        except Exception:
+            continue
+    return dates, latest_mtime_ns
+
+
+@lru_cache(maxsize=16)
+def _discover_columns_cached(root_str: str, partition_dates_key: tuple[str, ...], latest_mtime_ns: int) -> tuple[str, ...]:
+    if not partition_dates_key:
+        return ()
     names: set[str] = set()
-    for trade_date in partition_dates:
-        path = Path(root) / f"date={trade_date}" / "part-00000.parquet"
+    for trade_date in partition_dates_key:
+        path = Path(root_str) / f"date={trade_date}" / "part-00000.parquet"
         if not path.exists():
             continue
         try:
-            df = pd.read_parquet(path)
+            import pyarrow.parquet as pq
+
+            schema_names = pq.ParquetFile(path).schema_arrow.names
         except Exception:
-            continue
-        for c in df.columns:
+            try:
+                schema_names = list(pd.read_parquet(path, columns=[]).columns)
+            except Exception:
+                continue
+        for c in schema_names:
             c_str = str(c)
             if c_str and c_str not in KEY_COLUMNS:
                 names.add(c_str)
-    return sorted(names)
+    return tuple(sorted(names))
 
 
-def build_task_param_context(
-    *,
-    factors_dir: str | Path = "data/factors",
-    labels_dir: str | Path = "data/labels",
-    preferred_start_date: str | None = None,
-    preferred_end_date: str | None = None,
-    default_n_quantiles: int = DEFAULT_N_QUANTILES,
+def _discover_columns(root: str | Path, partition_dates: list[str], latest_mtime_ns: int = 0) -> list[str]:
+    return list(
+        _discover_columns_cached(
+            str(Path(root)),
+            tuple(str(x) for x in partition_dates),
+            int(latest_mtime_ns),
+        )
+    )
+
+
+@lru_cache(maxsize=16)
+def _build_task_param_context_base(
+    factors_dir_str: str,
+    labels_dir_str: str,
+    factors_snapshot_mtime_ns: int,
+    labels_snapshot_mtime_ns: int,
 ) -> dict[str, Any]:
     reasons: list[str] = []
-    factor_dates = _list_partition_dates(factors_dir)
-    label_dates = _list_partition_dates(labels_dir)
-    factor_cols = _discover_columns(factors_dir, factor_dates)
-    label_cols = _discover_columns(labels_dir, label_dates)
+    factor_dates, _ = _partition_snapshot(factors_dir_str)
+    label_dates, _ = _partition_snapshot(labels_dir_str)
+    factor_cols = _discover_columns(factors_dir_str, factor_dates, factors_snapshot_mtime_ns)
+    label_cols = _discover_columns(labels_dir_str, label_dates, labels_snapshot_mtime_ns)
 
     try:
         registry_factors = sorted({str(x) for x in list_factors() if str(x)})
@@ -116,6 +145,34 @@ def build_task_param_context(
         available_end = None
         reasons.append("因子与标签分区无可用日期交集。")
 
+    return {
+        "available_factors": available_factors,
+        "available_labels": available_labels,
+        "available_start_date": _fmt_date(available_start),
+        "available_end_date": _fmt_date(available_end),
+        "empty_reasons": reasons,
+    }
+
+
+def build_task_param_context(
+    *,
+    factors_dir: str | Path = "data/factors",
+    labels_dir: str | Path = "data/labels",
+    preferred_start_date: str | None = None,
+    preferred_end_date: str | None = None,
+    default_n_quantiles: int = DEFAULT_N_QUANTILES,
+) -> dict[str, Any]:
+    factor_dates, factor_mtime_ns = _partition_snapshot(factors_dir)
+    label_dates, label_mtime_ns = _partition_snapshot(labels_dir)
+    base = _build_task_param_context_base(
+        str(Path(factors_dir)),
+        str(Path(labels_dir)),
+        int(factor_mtime_ns),
+        int(label_mtime_ns),
+    )
+    available_start = _parse_date(str(base.get("available_start_date", "")))
+    available_end = _parse_date(str(base.get("available_end_date", "")))
+
     pref_start = _parse_date(str(preferred_start_date or ""))
     pref_end = _parse_date(str(preferred_end_date or ""))
     default_start = available_start
@@ -129,14 +186,14 @@ def build_task_param_context(
         default_end = available_end
 
     return {
-        "available_factors": available_factors,
-        "available_labels": available_labels,
+        "available_factors": list(base.get("available_factors", [])),
+        "available_labels": list(base.get("available_labels", [])),
         "available_start_date": _fmt_date(available_start),
         "available_end_date": _fmt_date(available_end),
         "default_start_date": _fmt_date(default_start),
         "default_end_date": _fmt_date(default_end),
         "default_n_quantiles": max(2, int(default_n_quantiles)),
-        "empty_reasons": reasons,
+        "empty_reasons": list(base.get("empty_reasons", [])),
     }
 
 

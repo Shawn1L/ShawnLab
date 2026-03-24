@@ -1389,6 +1389,16 @@ def test_detail_param_rerun_blocks_when_matched_result_is_legacy(monkeypatch):
     assert any("legacy" in w for w in fake_st.warnings)
 
 
+def test_normalize_preprocessing_snapshot_handles_invalid_min_samples():
+    module = _load_module()
+    fn = module._normalize_preprocessing_snapshot  # type: ignore[attr-defined]
+    assert fn({"min_samples_per_day": ""})["min_samples_per_day"] == 30
+    assert fn({"min_samples_per_day": "abc"})["min_samples_per_day"] == 30
+    assert fn({"min_samples_per_day": None})["min_samples_per_day"] == 30
+    assert fn({"min_samples_per_day": -5})["min_samples_per_day"] == 30
+    assert fn({"min_samples_per_day": "12"})["min_samples_per_day"] == 12
+
+
 def test_task_center_page_highlights_task_from_query(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
