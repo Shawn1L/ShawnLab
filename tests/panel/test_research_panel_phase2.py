@@ -421,11 +421,13 @@ def test_phase2_compare_drawer_from_checked_rows(monkeypatch):
     monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
     monkeypatch.setattr(module, "load_detail_artifacts", lambda record: _mock_detail_artifacts())
     monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: _TestTaskCenter())
+    monkeypatch.setattr(module, "render_detail_page", lambda **kwargs: None)
 
     module.main()
 
-    assert any("result_id" in df.columns for df in fake_st.dataframes)
-    assert len(fake_st.line_charts) >= 1
+    summary_df = next(df for df in fake_st.dataframes if "result_id" in df.columns)
+    assert len(summary_df) == 2
+    assert len(fake_st.line_charts) == 3
 
 
 def test_phase2_task_management_route_kept_intact(monkeypatch):
