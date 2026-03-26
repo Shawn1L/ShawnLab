@@ -699,67 +699,34 @@ def test_batch_task_shortcut_blocks_when_multiple_quantiles_in_filtered_view(mon
     assert any("个分组数" in w for w in fake_st.warnings)
 
 
-def test_compare_page_default_factors_follow_summary_metrics_ic_ir(monkeypatch):
+def test_legacy_compare_page_alias_falls_back_to_analysis_page(monkeypatch):
     module = _load_module()
-    loaded_factors: list[str] = []
     fake_st = _FakeStreamlit(
-        widget_values={
-            "页面": "多因子比较",
-        }
+        widget_values={"Coverage阈值": 0.0, "低覆盖率处理": "gray", "排序指标": "ic_ir", "最小有效天数": 0, "因子": [], "标签": [], "分组数": []},
+        query_params={"page": "多因子比较"},
     )
     monkeypatch.setattr(module, "st", fake_st)
     monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
     monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
-
-    def _fake_load_detail(record):
-        loaded_factors.append(str(record.get("factor_name", "")))
-        return {
-            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
-            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "rolling_mean_ic": [0.1]}),
-            "daily_quantile_returns": pd.DataFrame(),
-            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
-            "factor_distribution": pd.DataFrame(),
-            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
-        }
-
-    monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
     module.main()
+    assert fake_st.query_params.get("page") == "多因子比较"
+    assert any(label == "Factor" for label, _ in fake_st.metrics)
 
-    # _index_payload summary_metrics.ic_ir: ret_30(0.9) > ret_20(0.5) > ret_10(0.2)
-    assert loaded_factors[:3] == ["ret_30", "ret_20", "ret_10"]
 
-
-def test_compare_page_primary_factor_highlight_in_unified_chart(monkeypatch):
+def test_legacy_advanced_page_alias_falls_back_to_analysis_page(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
-        widget_values={
-            "页面": "多因子比较",
-            "主因子（高亮）": "ret_20",
-            "比较因子（2-6）": ["ret_10", "ret_20", "ret_30"],
-            "Y轴模式": "统一Y轴",
-            "比较指标": "rolling_mean_ic",
-        }
+        widget_values={"Coverage阈值": 0.0, "低覆盖率处理": "gray", "排序指标": "ic_ir", "最小有效天数": 0, "因子": [], "标签": [], "分组数": []},
+        query_params={"page": "高级分析"},
     )
     monkeypatch.setattr(module, "st", fake_st)
     monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
     monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
-
-    def _fake_load_detail(record):
-        return {
-            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02"], "ic": [0.1], "rank_ic": [0.1]}),
-            "rolling_ic": pd.DataFrame({"trade_date": ["2025-01-02", "2025-01-03"], "rolling_mean_ic": [0.1, 0.2]}),
-            "daily_quantile_returns": pd.DataFrame(),
-            "daily_spread": pd.DataFrame({"trade_date": ["2025-01-02"], "spread_return": [0.1]}),
-            "factor_distribution": pd.DataFrame(),
-            "daily_load_stats": pd.DataFrame({"trade_date": ["2025-01-02"], "factor_rows": [10], "merged_rows": [8]}),
-        }
-
-    monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
     module.main()
-
-    assert len(fake_st.line_charts) >= 1
-    first_chart = fake_st.line_charts[0]
-    assert "★ ret_20" in list(first_chart.columns)
+    assert fake_st.query_params.get("page") == "高级分析"
+    assert any(label == "Factor" for label, _ in fake_st.metrics)
 
 
 def test_detail_page_can_submit_topk_backtest_task(monkeypatch):
@@ -767,7 +734,7 @@ def test_detail_page_can_submit_topk_backtest_task(monkeypatch):
     captured: dict[str, Any] = {}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -813,7 +780,7 @@ def test_detail_page_blocks_single_eval_submit_when_task_resources_unavailable(m
     module = _load_module()
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -874,7 +841,7 @@ def test_new_single_task_entry_can_submit_unseen_params(monkeypatch):
     captured: dict[str, Any] = {}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -933,7 +900,7 @@ def test_new_single_task_entry_can_submit_unseen_params(monkeypatch):
     assert captured["start_date"] == "2025-01-05"
     assert captured["end_date"] == "2025-01-25"
     assert captured["n_quantiles"] == 7
-    assert fake_st.query_params.get("page") == "任务中心"
+    assert fake_st.query_params.get("page") == "评估任务管理"
     assert fake_st.query_params.get("task_id") == "new_task_1"
 
 
@@ -951,7 +918,7 @@ def test_new_single_task_entry_existing_match_can_rerun(monkeypatch):
     }
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1013,7 +980,7 @@ def test_new_single_task_entry_existing_match_can_rerun(monkeypatch):
     assert captured["winsorize_method"] == "winsor_pct"
     assert captured["standardize"] is False
     assert captured["min_samples_per_day"] == 88
-    assert fake_st.query_params.get("page") == "任务中心"
+    assert fake_st.query_params.get("page") == "评估任务管理"
     assert fake_st.query_params.get("task_id") == "rerun_task_1"
 
 
@@ -1026,7 +993,7 @@ def test_new_single_task_entry_rerun_blocks_when_matched_result_is_legacy(monkey
     called = {"submit": False}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1088,7 +1055,7 @@ def test_new_single_task_entry_matching_uses_preprocessing_hash(monkeypatch):
     captured: dict[str, Any] = {}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1133,7 +1100,7 @@ def test_new_single_task_entry_any_hash_does_not_claim_existing_hit(monkeypatch)
     captured: dict[str, Any] = {}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1185,7 +1152,7 @@ def test_detail_param_create_task_keeps_current_min_samples(monkeypatch):
     captured: dict[str, Any] = {}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1233,7 +1200,7 @@ def test_detail_submit_blocks_when_selected_result_is_legacy_preprocessing(monke
     called = {"submit": False}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1288,7 +1255,7 @@ def test_detail_param_rerun_keeps_current_min_samples(monkeypatch):
     captured: dict[str, Any] = {}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1355,7 +1322,7 @@ def test_detail_param_rerun_uses_selected_preprocessing_hash_snapshot(monkeypatc
     captured: dict[str, Any] = {}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1416,7 +1383,7 @@ def test_detail_param_rerun_blocks_when_matched_result_is_legacy(monkeypatch):
     captured = {"submit": False}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1482,9 +1449,9 @@ def test_task_center_page_highlights_task_from_query(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "任务中心",
+            "页面": "评估任务管理",
         },
-        query_params={"page": "任务中心", "task_id": "t_2"},
+        query_params={"page": "评估任务管理", "task_id": "t_2"},
     )
     monkeypatch.setattr(module, "st", fake_st)
     monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: {"stats": {}, "factor_results": []})
@@ -1496,7 +1463,7 @@ def test_task_center_page_highlights_task_from_query(monkeypatch):
     monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: center)
     module.main()
 
-    assert fake_st.query_params.get("page") == "任务中心"
+    assert fake_st.query_params.get("page") == "评估任务管理"
     assert fake_st.query_params.get("task_id") == str(t2.get("task_id"))
 
 
@@ -1528,81 +1495,20 @@ def test_submit_topk_backtest_task_command_contains_research_context():
     assert "--preprocessing_hash hash123" in joined
 
 
-def test_advanced_page_correlation_uses_aligned_context(monkeypatch):
+def test_new_task_management_page_query_routes_to_task_monitor(monkeypatch):
     module = _load_module()
-    loaded_ids: list[str] = []
     fake_st = _FakeStreamlit(
-        widget_values={
-            "页面": "高级分析",
-            "相关性因子（2-8）": ["ret_10", "ret_20"],
-            "相关性上下文: 标签": "label_fwd_5",
-            "相关性上下文: 区间": "2025-01-01~2025-01-31",
-            "相关性上下文: 分组数": 10,
-            "相关性上下文: 预处理Hash": "h1",
-        }
+        widget_values={},
+        query_params={"page": "评估任务管理"},
     )
-
-    payload = {
-        "generated_at_utc": "2026-03-20T00:00:00Z",
-        "stats": {"factor_result_count": 3, "batch_summary_count": 0, "coverage_report_count": 0, "backtest_count": 0},
-        "coverage_reports": [],
-        "factor_results": [
-            {
-                "result_id": "ret10_ctx_a_new",
-                "factor_name": "ret_10",
-                "label_name": "label_fwd_5",
-                "start_date": "2025-01-01",
-                "end_date": "2025-01-31",
-                "n_quantiles": 10,
-                "preprocessing_hash": "h1",
-                "generated_at": "2026-03-20T10:00:00Z",
-                "summary_metrics": {},
-            },
-            {
-                "result_id": "ret20_ctx_b_new",
-                "factor_name": "ret_20",
-                "label_name": "label_fwd_10",
-                "start_date": "2025-02-01",
-                "end_date": "2025-02-28",
-                "n_quantiles": 5,
-                "preprocessing_hash": "h2",
-                "generated_at": "2026-03-20T10:00:00Z",
-                "summary_metrics": {},
-            },
-            {
-                "result_id": "ret20_ctx_a_old",
-                "factor_name": "ret_20",
-                "label_name": "label_fwd_5",
-                "start_date": "2025-01-01",
-                "end_date": "2025-01-31",
-                "n_quantiles": 10,
-                "preprocessing_hash": "h1",
-                "generated_at": "2026-03-19T10:00:00Z",
-                "summary_metrics": {},
-            },
-        ],
-    }
-
     monkeypatch.setattr(module, "st", fake_st)
-    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: payload)
-    monkeypatch.setattr(module, "latest_factor_results", lambda index: index["factor_results"])
-
-    def _fake_load_detail(record):
-        loaded_ids.append(str(record.get("result_id", "")))
-        return {
-            "daily_ic": pd.DataFrame({"trade_date": ["2025-01-02", "2025-01-03"], "ic": [0.1, 0.2]}),
-            "rolling_ic": pd.DataFrame(),
-            "daily_quantile_returns": pd.DataFrame(),
-            "daily_spread": pd.DataFrame(),
-            "factor_distribution": pd.DataFrame(),
-            "daily_load_stats": pd.DataFrame(),
-        }
-
-    monkeypatch.setattr(module, "load_detail_artifacts", _fake_load_detail)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: {"stats": {}, "factor_results": []})
+    center = _TestTaskCenter()
+    center.submit_task(task_type="single_eval", params={"factor_name": "ret_10"}, command=["python"], artifact_path="")
+    monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: center)
     module.main()
-    assert "ret10_ctx_a_new" in loaded_ids
-    assert "ret20_ctx_a_old" in loaded_ids
-    assert "ret20_ctx_b_new" not in loaded_ids
+    assert fake_st.query_params.get("page") == "评估任务管理"
+    assert any("task_id" in df.columns for df in fake_st.dataframes if isinstance(df, pd.DataFrame))
 
 
 def test_save_tags_keeps_existing_custom_tags(monkeypatch):
@@ -1610,7 +1516,7 @@ def test_save_tags_keeps_existing_custom_tags(monkeypatch):
     captured: dict[str, Any] = {}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1657,7 +1563,7 @@ def test_session_create_attaches_result_and_params_snapshot(monkeypatch):
     called: dict[str, Any] = {}
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1753,7 +1659,7 @@ def test_overview_factor_color_scope_warns_when_selected_too_many(monkeypatch):
     }
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
@@ -1789,7 +1695,7 @@ def test_overview_color_legend_follows_actual_top_bar_factors(monkeypatch):
     captured_markdowns: list[str] = []
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "总览与详情",
+            "页面": "因子分析",
             "Coverage阈值": 0.0,
             "低覆盖率处理": "gray",
             "排序指标": "ic_ir",
