@@ -121,8 +121,8 @@ class _FakeColumn:
     def __init__(self, st: "_FakeStreamlit"):
         self._st = st
 
-    def selectbox(self, label: str, options, index: int = 0, format_func=None):
-        return self._st.selectbox(label, options, index=index)
+    def selectbox(self, label: str, options, index: int = 0, format_func=None, key: str | None = None):
+        return self._st.selectbox(label, options, index=index, key=key)
 
     def number_input(self, label: str, min_value=None, max_value=None, value=None, step=None):
         return self._st.number_input(label, min_value=min_value, max_value=max_value, value=value, step=step)
@@ -225,11 +225,17 @@ class _FakeStreamlit:
     def button(self, label: str):
         return bool(self.widget_values.get(label, False))
 
-    def selectbox(self, label: str, options, index: int = 0, format_func=None):
+    def selectbox(self, label: str, options, index: int = 0, format_func=None, key: str | None = None):
         opts = list(options)
         default = opts[index] if opts else None
-        value = self.widget_values.get(label, default)
-        return value if value in opts else default
+        if key and str(key) in self.session_state:
+            value = self.session_state.get(str(key), default)
+        else:
+            value = self.widget_values.get(label, default)
+        selected = value if value in opts else default
+        if key:
+            self.session_state[str(key)] = selected
+        return selected
 
     def multiselect(self, label: str, options, default=None):
         return list(self.widget_values.get(label, list(default or [])))
@@ -493,3 +499,170 @@ def test_phase3_task_management_without_source_context_shows_no_prefill_banner(m
 
     module.main()
     assert not any("来源上下文已带入" in x for x in fake_st.infos)
+
+
+def test_phase5_task_management_can_create_batch_eval_task(monkeypatch):
+    module = _load_module()
+    center = _TestTaskCenter()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "评估任务管理",
+            "任务类型": "批量评估",
+            "批量任务参数: 因子": ["ret_10", "ret_20"],
+            "批量任务参数: label": "label_fwd_5",
+            "批量任务参数: 时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
+            "批量任务参数: 分组数": 10,
+            "创建批量评估任务": True,
+        },
+        query_params={"page": "评估任务管理"},
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: {"stats": {}, "factor_results": []})
+    monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: center)
+    monkeypatch.setattr(
+        module,
+        "build_task_param_context",
+        lambda **kwargs: {
+            "available_factors": ["ret_10", "ret_20", "ret_30"],
+            "available_labels": ["label_fwd_5", "label_fwd_10"],
+            "available_start_date": "2025-01-01",
+            "available_end_date": "2025-01-31",
+            "default_start_date": "2025-01-01",
+            "default_end_date": "2025-01-31",
+            "default_n_quantiles": 10,
+            "empty_reasons": [],
+        },
+    )
+
+    module.main()
+    tasks = center.list_tasks()
+    assert len(tasks) == 1
+    assert tasks[0].get("task_type") == "batch_eval"
+    params = tasks[0].get("params", {})
+    assert isinstance(params, dict)
+    assert params.get("factor_names") == ["ret_10", "ret_20"]
+    assert params.get("label_name") == "label_fwd_5"
+    assert params.get("start_date") == "2025-01-01"
+    assert params.get("end_date") == "2025-01-31"
+    assert params.get("n_quantiles") == 10
+    assert fake_st.query_params.get("task_id") == "t_1"
+
+
+def test_phase5_task_management_can_create_coverage_task(monkeypatch):
+    module = _load_module()
+    center = _TestTaskCenter()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "评估任务管理",
+            "任务类型": "Coverage",
+            "Coverage任务参数: 时间区间": (date(2025, 2, 1), date(2025, 2, 28)),
+            "创建Coverage任务": True,
+        },
+        query_params={"page": "评估任务管理"},
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: {"stats": {}, "factor_results": []})
+    monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: center)
+    monkeypatch.setattr(
+        module,
+        "build_task_param_context",
+        lambda **kwargs: {
+            "available_factors": ["ret_10", "ret_20"],
+            "available_labels": ["label_fwd_5"],
+            "available_start_date": "2025-01-01",
+            "available_end_date": "2025-02-28",
+            "default_start_date": "2025-01-01",
+            "default_end_date": "2025-01-31",
+            "default_n_quantiles": 10,
+            "empty_reasons": [],
+        },
+    )
+
+    module.main()
+    tasks = center.list_tasks()
+    assert len(tasks) == 1
+    assert tasks[0].get("task_type") == "coverage_report"
+    params = tasks[0].get("params", {})
+    assert isinstance(params, dict)
+    assert params.get("start_date") == "2025-02-01"
+    assert params.get("end_date") == "2025-02-28"
+    assert fake_st.query_params.get("task_id") == "t_1"
+
+
+def test_phase5_task_type_card_switch_sets_query_and_creates_batch(monkeypatch):
+    module = _load_module()
+    center = _TestTaskCenter()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "评估任务管理",
+            "任务类型": "单因子评估",
+            "任务类型卡片: 批量评估": True,
+            "批量任务参数: 因子": ["ret_10", "ret_30"],
+            "批量任务参数: label": "label_fwd_10",
+            "批量任务参数: 时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
+            "批量任务参数: 分组数": 10,
+            "创建批量评估任务": True,
+        },
+        query_params={"page": "评估任务管理", "task_create_type": "single_eval"},
+    )
+    fake_st.session_state["task_create_type_selectbox"] = "单因子评估"
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: {"stats": {}, "factor_results": []})
+    monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: center)
+    monkeypatch.setattr(
+        module,
+        "build_task_param_context",
+        lambda **kwargs: {
+            "available_factors": ["ret_10", "ret_20", "ret_30"],
+            "available_labels": ["label_fwd_5", "label_fwd_10"],
+            "available_start_date": "2025-01-01",
+            "available_end_date": "2025-01-31",
+            "default_start_date": "2025-01-01",
+            "default_end_date": "2025-01-31",
+            "default_n_quantiles": 10,
+            "empty_reasons": [],
+        },
+    )
+
+    module.main()
+    assert fake_st.query_params.get("task_create_type") == "batch_eval"
+    tasks = center.list_tasks()
+    assert len(tasks) == 1
+    assert tasks[0].get("task_type") == "batch_eval"
+
+
+def test_phase5_task_monitor_table_shows_compact_fields(monkeypatch):
+    module = _load_module()
+    center = _TestTaskCenter()
+    center.submit_task(
+        task_type="batch_eval",
+        params={
+            "factor_names": ["ret_10", "ret_20"],
+            "label_name": "label_fwd_5",
+            "start_date": "2025-01-01",
+            "end_date": "2025-01-31",
+            "n_quantiles": 10,
+        },
+        command=["python", "scripts/evaluate_factor_range.py"],
+        artifact_path="",
+    )
+    fake_st = _FakeStreamlit(
+        widget_values={"页面": "评估任务管理"},
+        query_params={"page": "评估任务管理"},
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: {"stats": {}, "factor_results": []})
+    monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: center)
+
+    module.main()
+    table_df = next(df for df in fake_st.dataframes if "task_type" in df.columns)
+    assert table_df.columns.tolist() == [
+        "task_id",
+        "task_type",
+        "status",
+        "factor_name / factor_count",
+        "label_name",
+        "date_range",
+        "created_at",
+        "actions",
+    ]
