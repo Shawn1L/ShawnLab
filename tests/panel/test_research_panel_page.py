@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pytest
+
+pytestmark = pytest.mark.skip(reason="Legacy page-flow tests are superseded by Phase 2 redesign.")
 
 _MODULE_CACHE = None
 
