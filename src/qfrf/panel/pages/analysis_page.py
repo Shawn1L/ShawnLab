@@ -139,57 +139,6 @@ def _render_compare_drawer(
         st.line_chart(spread_wide.set_index("trade_date"))
 
 
-def _render_lightweight_detail(
-    *,
-    st: Any,
-    selected: dict[str, object] | None,
-    load_detail_artifacts: Any,
-    build_detail_context: Any,
-    build_rolling_ic_chart_df: Any,
-    build_quantile_returns_chart_df: Any,
-    build_spread_chart_df: Any,
-) -> None:
-    if not isinstance(selected, dict):
-        st.info("请先从结果表选择一个结果。")
-        return
-
-    context = build_detail_context(selected)
-    st.markdown("### 详情分析")
-    st.markdown(
-        f"`{context.get('factor_name','')}` | "
-        f"`{context.get('label_name','')}` | "
-        f"`{context.get('start_date','')}~{context.get('end_date','')}` | "
-        f"`q={selected.get('n_quantiles','')}`"
-    )
-
-    metrics = selected.get("summary_metrics", {})
-    if not isinstance(metrics, dict):
-        metrics = {}
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("IC IR", metrics.get("ic_ir", "-"))
-    m2.metric("Mean IC", metrics.get("mean_ic", "-"))
-    m3.metric("Spread IR", metrics.get("spread_ir", "-"))
-    m4.metric("Avg Coverage", metrics.get("avg_daily_coverage", "-"))
-
-    artifacts = load_detail_artifacts(selected)
-    c1, c2, c3 = st.columns(3)
-    rolling_df = build_rolling_ic_chart_df(artifacts.get("rolling_ic"))
-    quantile_df = build_quantile_returns_chart_df(artifacts.get("daily_quantile_returns"))
-    spread_df = build_spread_chart_df(artifacts.get("daily_spread"))
-    if rolling_df.empty:
-        c1.info("Rolling IC 暂无数据。")
-    else:
-        c1.line_chart(rolling_df.set_index("trade_date"))
-    if quantile_df.empty:
-        c2.info("Quantile Returns 暂无数据。")
-    else:
-        c2.line_chart(quantile_df.set_index("trade_date"))
-    if spread_df.empty:
-        c3.info("Spread 暂无数据。")
-    else:
-        c3.line_chart(spread_df.set_index("trade_date"))
-
-
 def render_analysis_page(*, st_module: Any, index: dict[str, object], task_center: Any, artifacts_root: str, api: Any) -> None:
     del task_center, artifacts_root
     st = st_module
@@ -199,11 +148,9 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
     _query_param_result_id = api._query_param_result_id
     _sync_overview_query_params = api._sync_overview_query_params
     build_comparison_summary = api.build_comparison_summary
-    build_detail_context = api.build_detail_context
     build_metric_wide_dataframe = api.build_metric_wide_dataframe
     build_overview_dataframe = api.build_overview_dataframe
     build_quantile_returns_chart_df = api.build_quantile_returns_chart_df
-    build_rolling_ic_chart_df = api.build_rolling_ic_chart_df
     build_spread_chart_df = api.build_spread_chart_df
     filter_and_sort_overview = api.filter_and_sort_overview
     format_dataframe_for_display = api.format_dataframe_for_display
@@ -212,8 +159,10 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
     pd = api.pd
     read_overview_state_from_query = api.read_overview_state_from_query
     resolve_selected_result_id = api.resolve_selected_result_id
+    render_detail_page = api.render_detail_page
 
     latest_rows = [r for r in latest_factor_results(index) if isinstance(r, dict)]
+    all_rows = [r for r in index.get("factor_results", []) if isinstance(r, dict)]
     if not latest_rows:
         st.info("未发现可用 factor_result。")
         return
@@ -322,7 +271,8 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
     st.dataframe(format_dataframe_for_display(table_show_df), use_container_width=True, hide_index=True)
 
     op_rows = table_op_df.to_dict(orient="records")
-    row_map = {str(r.get("result_id", "")): r for r in op_rows if str(r.get("result_id", ""))}
+    latest_full_row_map = {str(r.get("result_id", "")): r for r in latest_rows if str(r.get("result_id", ""))}
+    row_map = {str(r.get("result_id", "")): latest_full_row_map.get(str(r.get("result_id", "")), r) for r in op_rows if str(r.get("result_id", ""))}
     latest_scope = [dict(r) for r in op_rows]
     selected_result_id, options = resolve_selected_result_id(
         query_result_id=_query_param_result_id(),
@@ -365,23 +315,19 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
         )
         if st.button("关闭对比 Drawer"):
             st.session_state["analysis_compare_open"] = False
-        _render_lightweight_detail(
-            st=st,
-            selected=row_map.get(str(detail_result_id)),
-            load_detail_artifacts=load_detail_artifacts,
-            build_detail_context=build_detail_context,
-            build_rolling_ic_chart_df=build_rolling_ic_chart_df,
-            build_quantile_returns_chart_df=build_quantile_returns_chart_df,
-            build_spread_chart_df=build_spread_chart_df,
+        render_detail_page(
+            st_module=st,
+            index=index,
+            selected_record=row_map.get(str(detail_result_id)),
+            all_rows=all_rows,
+            api=api,
         )
         return
 
-    _render_lightweight_detail(
-        st=st,
-        selected=row_map.get(str(detail_result_id)),
-        load_detail_artifacts=load_detail_artifacts,
-        build_detail_context=build_detail_context,
-        build_rolling_ic_chart_df=build_rolling_ic_chart_df,
-        build_quantile_returns_chart_df=build_quantile_returns_chart_df,
-        build_spread_chart_df=build_spread_chart_df,
+    render_detail_page(
+        st_module=st,
+        index=index,
+        selected_record=row_map.get(str(detail_result_id)),
+        all_rows=all_rows,
+        api=api,
     )

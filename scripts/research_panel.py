@@ -68,6 +68,7 @@ from qfrf.panel.params import (  # noqa: E402
     validate_task_params,
 )
 from qfrf.panel.pages.analysis_page import render_analysis_page  # noqa: E402
+from qfrf.panel.pages.detail_page import render_detail_page  # noqa: E402
 from qfrf.panel.pages.task_management_page import render_task_management_page  # noqa: E402
 from qfrf.panel.session import (  # noqa: E402
     attach_params_snapshot_to_session,
@@ -1073,11 +1074,14 @@ def main() -> None:
     page = st.selectbox("页面", options=page_options, index=page_default_index)
     if not _query_page_matches_selected(page_query_raw, page):
         st.query_params["page"] = str(page)
+    page_api = SimpleNamespace(**globals())
     if page == _PAGE_TASK_MANAGEMENT:
         render_task_management_page(
             st_module=st,
             center=task_center,
             selected_task_id=_query_param_task_id(),
+            api=page_api,
+            artifacts_root=artifacts_root,
         )
         return
 
@@ -1086,7 +1090,7 @@ def main() -> None:
         index=index,
         task_center=task_center,
         artifacts_root=artifacts_root,
-        api=SimpleNamespace(**globals()),
+        api=page_api,
     )
 
 
