@@ -81,6 +81,8 @@ from qfrf.panel.tasks import TaskCenter  # noqa: E402
 
 
 _TASK_CENTERS: dict[str, TaskCenter] = {}
+_TASK_CENTERS_SESSION_KEY = "_qfrf_task_centers"
+_AUTO_REFRESH_TASK_TYPES = {"single_eval", "batch_eval", "coverage_report", "topk_backtest"}
 _DEFAULT_PREPROCESSING: dict[str, object] = {
     "factor_nan_policy": "cross_section_median",
     "label_nan_policy": "drop",
@@ -338,11 +340,58 @@ def _sync_overview_query_params(state: dict[str, object]) -> None:
 
 def _task_center_for_root(artifacts_root: str) -> TaskCenter:
     key = str(Path(str(artifacts_root)).resolve())
-    center = _TASK_CENTERS.get(key)
+    centers = _TASK_CENTERS
+    session_state = getattr(st, "session_state", None)
+    if session_state is not None:
+        maybe_centers = session_state.get(_TASK_CENTERS_SESSION_KEY)
+        if isinstance(maybe_centers, dict):
+            centers = maybe_centers
+        else:
+            session_state[_TASK_CENTERS_SESSION_KEY] = centers
+    center = centers.get(key)
     if center is None:
         center = TaskCenter(store_dir=Path(key) / "panel" / "task_center", max_concurrent=2)
-        _TASK_CENTERS[key] = center
+        centers[key] = center
+        if session_state is not None:
+            session_state[_TASK_CENTERS_SESSION_KEY] = centers
     return center
+
+
+def _tick_task_center_and_maybe_refresh_index(
+    center: TaskCenter,
+    *,
+    artifacts_root: str,
+    refresh: bool = False,
+    current_index: dict[str, object] | None = None,
+) -> dict[str, object]:
+    before_status = {
+        str(r.get("task_id", "")): (
+            str(r.get("status", "")),
+            str(r.get("task_type", "")),
+        )
+        for r in center.list_tasks()
+        if isinstance(r, dict) and str(r.get("task_id", ""))
+    }
+    center.tick()
+    should_refresh = bool(refresh)
+    if not should_refresh:
+        for row in center.list_tasks():
+            if not isinstance(row, dict):
+                continue
+            task_id = str(row.get("task_id", ""))
+            if not task_id:
+                continue
+            prev = before_status.get(task_id)
+            if prev is None:
+                continue
+            prev_status, task_type = prev
+            now_status = str(row.get("status", ""))
+            if prev_status == "running" and now_status == "success" and task_type in _AUTO_REFRESH_TASK_TYPES:
+                should_refresh = True
+                break
+    if should_refresh or current_index is None:
+        return load_factor_result_index(artifacts_root=artifacts_root, refresh=should_refresh)
+    return current_index
 
 
 def _stable_suffix(payload: dict[str, object]) -> str:
@@ -980,8 +1029,11 @@ def main() -> None:
     artifacts_root = st.sidebar.text_input("Artifacts Root", value="artifacts")
     refresh = st.sidebar.button("Refresh Index")
     task_center = _task_center_for_root(artifacts_root)
-    task_center.tick()
-    index = load_factor_result_index(artifacts_root=artifacts_root, refresh=refresh)
+    index = _tick_task_center_and_maybe_refresh_index(
+        task_center,
+        artifacts_root=artifacts_root,
+        refresh=refresh,
+    )
 
     stats = index.get("stats", {})
     st.caption(

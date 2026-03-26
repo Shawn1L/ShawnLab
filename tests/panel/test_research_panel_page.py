@@ -66,7 +66,49 @@ class _TestTaskCenter:
         return cloned
 
 
-def _load_module():
+class _TransitionTaskCenter:
+    def __init__(self):
+        self.max_concurrent = 2
+        self._tasks = [
+            {
+                "task_id": "t_running",
+                "task_type": "single_eval",
+                "status": "running",
+                "created_at": "2026-03-25T00:00:00Z",
+                "started_at": "2026-03-25T00:00:01Z",
+                "ended_at": "",
+                "retry_count": 0,
+                "dedup_hits": 0,
+                "artifact_path": "",
+                "error": "",
+            }
+        ]
+
+    def tick(self):
+        self._tasks[0]["status"] = "success"
+        self._tasks[0]["ended_at"] = "2026-03-25T00:05:00Z"
+        return None
+
+    def set_max_concurrent(self, value: int):
+        self.max_concurrent = int(value)
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        return list(self._tasks)
+
+    def get_task(self, task_id: str):
+        for t in self._tasks:
+            if str(t.get("task_id", "")) == str(task_id):
+                return t
+        return None
+
+    def read_task_log(self, task_id: str, *, max_lines: int = 200) -> str:
+        return ""
+
+    def retry_task(self, task_id: str):
+        return None
+
+
+def _load_module(*, use_fake_task_center: bool = True):
     global _MODULE_CACHE
     if _MODULE_CACHE is None:
         script_path = Path("scripts/research_panel.py").resolve()
@@ -80,7 +122,8 @@ def _load_module():
     # Keep tests isolated when reusing cached module object.
     if hasattr(module, "_TASK_CENTERS"):
         module._TASK_CENTERS.clear()
-    module._task_center_for_root = lambda artifacts_root: _TestTaskCenter()
+    if use_fake_task_center:
+        module._task_center_for_root = lambda artifacts_root: _TestTaskCenter()
     module.build_task_param_context = lambda **kwargs: {
         "available_factors": ["ret_10", "ret_20", "ret_30"],
         "available_labels": ["label_fwd_5", "label_fwd_10"],
@@ -267,6 +310,7 @@ class _FakeStreamlit:
     def __init__(self, *, widget_values: dict[str, Any] | None = None, query_params: dict[str, Any] | None = None):
         self.widget_values = widget_values or {}
         self.query_params = dict(query_params or {})
+        self.session_state: dict[str, Any] = {}
         self.sidebar = _FakeSidebar(self)
         self.dataframes: list[pd.DataFrame] = []
         self.downloads: list[dict[str, Any]] = []
@@ -376,6 +420,41 @@ class _FakeStreamlit:
 
     def code(self, body: str):
         self.codes.append(str(body))
+
+
+def test_task_center_for_root_reuses_session_state_instance(monkeypatch):
+    module = _load_module(use_fake_task_center=False)
+    fake_st = _FakeStreamlit()
+    monkeypatch.setattr(module, "st", fake_st)
+
+    first = module._task_center_for_root("artifacts")  # type: ignore[attr-defined]
+    second = module._task_center_for_root("artifacts")  # type: ignore[attr-defined]
+
+    assert first is second
+    assert fake_st.session_state[module._TASK_CENTERS_SESSION_KEY][str(Path("artifacts").resolve())] is first
+
+
+def test_main_auto_refreshes_index_when_single_eval_completes(monkeypatch):
+    module = _load_module()
+    fake_st = _FakeStreamlit()
+    center = _TransitionTaskCenter()
+    refresh_calls: list[bool] = []
+
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: center)
+
+    def _fake_load_factor_result_index(*, artifacts_root="artifacts", index_path=None, refresh=False):
+        refresh_calls.append(bool(refresh))
+        return _index_payload()
+
+    monkeypatch.setattr(module, "load_factor_result_index", _fake_load_factor_result_index)
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "versions_for_group", lambda payload, group_key: [])
+
+    module.main()
+
+    assert refresh_calls
+    assert refresh_calls[0] is True
 
 
 def test_page_flow_filters_overview_and_updates_query_params(monkeypatch):
