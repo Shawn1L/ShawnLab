@@ -386,6 +386,48 @@ def test_phase3_missing_status_can_redirect_to_task_management(monkeypatch):
     assert fake_st.query_params.get("task_id") == "t_1"
 
 
+def test_phase3_invalid_query_result_id_still_keeps_missing_redirect_flow(monkeypatch):
+    module = _load_module()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "因子分析",
+            "时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
+            "因子": [],
+            "label": [],
+            "排序指标": "ic_ir",
+            "低覆盖率处理": "gray",
+            "Coverage阈值": 0.0,
+            "最小有效天数": 0,
+            "参数: 时间区间": (date(2030, 1, 1), date(2030, 1, 31)),
+            "去任务中心创建": True,
+        },
+        query_params={"result_id": "missing"},
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "load_detail_artifacts", lambda record: _mock_detail_artifacts())
+    monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: _TestTaskCenter())
+    monkeypatch.setattr(
+        module,
+        "build_task_param_context",
+        lambda **kwargs: {
+            "available_factors": ["ret_10"],
+            "available_labels": ["label_fwd_5"],
+            "available_start_date": "2025-01-01",
+            "available_end_date": "2025-01-31",
+            "default_start_date": "2025-01-01",
+            "default_end_date": "2025-01-31",
+            "default_n_quantiles": 10,
+            "empty_reasons": [],
+        },
+    )
+
+    module.main()
+    assert fake_st.query_params.get("page") == "评估任务管理"
+    assert fake_st.query_params.get("task_factor_name") == "ret_10"
+
+
 def test_phase3_advanced_analysis_keeps_any_preprocessing_context(monkeypatch):
     module = _load_module()
     rows = [

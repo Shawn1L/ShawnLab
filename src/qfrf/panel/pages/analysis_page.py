@@ -21,8 +21,6 @@ def resolve_analysis_workspace_mode(
             continue
         seen.add(key)
         effective_compare.append(key)
-    if len(effective_compare) > 6:
-        effective_compare = effective_compare[:6]
     if len(effective_compare) >= 2:
         return "compare", effective_compare
     selected = str(selected_result_id or "").strip()
@@ -245,6 +243,10 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
         options=options,
         default=[x for x in compare_default if x in options],
     )
+    if "analysis_compare_open" not in st.session_state:
+        st.session_state["analysis_compare_open"] = False
+    if toolbar3.button("打开对比 Drawer"):
+        st.session_state["analysis_compare_open"] = True
     mode, effective_compare_ids = resolve_analysis_workspace_mode(
         selected_result_id=detail_result_id,
         compare_queue_ids=[str(x) for x in selected_compare_ids],
@@ -253,18 +255,27 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
     )
     toolbar3.markdown(f"已选 {len(effective_compare_ids)} 个")
 
-    if mode == "compare":
+    compare_open = bool(st.session_state.get("analysis_compare_open", False))
+    if mode == "compare" or compare_open:
         render_compare_drawer(
             st=st,
-            selected_result_ids=[str(x) for x in effective_compare_ids],
+            selected_result_ids=[str(x) for x in selected_compare_ids],
             result_row_map=row_map,
             load_detail_artifacts=load_detail_artifacts,
             build_comparison_summary=build_comparison_summary,
             build_metric_wide_dataframe=build_metric_wide_dataframe,
             build_quantile_returns_chart_df=build_quantile_returns_chart_df,
         )
-        if len(selected_compare_ids) > 6:
-            st.warning("最多比较 6 个结果，已按前 6 个处理。")
+        if st.button("关闭对比 Drawer"):
+            st.session_state["analysis_compare_open"] = False
+        if mode == "detail":
+            render_detail_page(
+                st_module=st,
+                index=index,
+                selected_record=row_map.get(str(detail_result_id)),
+                all_rows=all_rows,
+                api=api,
+            )
         return
     if mode == "missing":
         st.warning("缺失状态: 资源不存在或结果不可用。")
