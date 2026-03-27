@@ -5,6 +5,34 @@ from typing import Any
 from qfrf.panel.components.compare_drawer import render_compare_drawer
 
 
+def resolve_analysis_workspace_mode(
+    *,
+    selected_result_id: str | None,
+    compare_queue_ids: list[str],
+    available_result_ids: list[str],
+    has_missing_state: bool = False,
+) -> tuple[str, list[str]]:
+    available = {str(x) for x in available_result_ids if str(x)}
+    seen: set[str] = set()
+    effective_compare: list[str] = []
+    for rid in compare_queue_ids:
+        key = str(rid or "").strip()
+        if not key or key in seen or key not in available:
+            continue
+        seen.add(key)
+        effective_compare.append(key)
+    if len(effective_compare) > 6:
+        effective_compare = effective_compare[:6]
+    if len(effective_compare) >= 2:
+        return "compare", effective_compare
+    selected = str(selected_result_id or "").strip()
+    if selected and selected in available:
+        return "detail", effective_compare
+    if has_missing_state:
+        return "missing", effective_compare
+    return "preload", effective_compare
+
+
 def render_analysis_page_shell(*, st_module: Any) -> None:
     st_module.subheader("因子分析")
     st_module.caption("首屏仅用于筛选结果、排序结果、勾选结果和进入详情分析。")
@@ -191,45 +219,62 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
     latest_full_row_map = {str(r.get("result_id", "")): r for r in latest_rows if str(r.get("result_id", ""))}
     row_map = {str(r.get("result_id", "")): latest_full_row_map.get(str(r.get("result_id", "")), r) for r in op_rows if str(r.get("result_id", ""))}
     latest_scope = [dict(r) for r in op_rows]
+    query_result_id = _query_param_result_id()
     selected_result_id, options = resolve_selected_result_id(
-        query_result_id=_query_param_result_id(),
+        query_result_id=query_result_id,
         latest_rows=latest_scope,
         all_rows=latest_scope,
     )
-    if not selected_result_id and options:
-        selected_result_id = str(options[0])
-    detail_result_id = st.selectbox(
+    select_options = ["(未选择)"] + [str(x) for x in options]
+    selected_label = str(selected_result_id) if selected_result_id in options else "(未选择)"
+    detail_select = st.selectbox(
         "点击行进入详情（兼容模式）",
-        options=options,
-        index=options.index(selected_result_id) if selected_result_id in options else 0,
+        options=select_options,
+        index=select_options.index(selected_label) if selected_label in select_options else 0,
     )
-    if str(st.query_params.get("result_id", "")) != str(detail_result_id):
-        st.query_params["result_id"] = str(detail_result_id)
+    detail_result_id = str(detail_select) if str(detail_select) != "(未选择)" else ""
+    if detail_result_id:
+        if str(st.query_params.get("result_id", "")) != str(detail_result_id):
+            st.query_params["result_id"] = str(detail_result_id)
+    elif "result_id" in st.query_params:
+        del st.query_params["result_id"]
 
-    compare_default = [detail_result_id] if detail_result_id else []
+    compare_default: list[str] = []
     selected_compare_ids = toolbar3.multiselect(
         "勾选对比结果（2-6）",
         options=options,
         default=[x for x in compare_default if x in options],
     )
-    toolbar3.markdown(f"已选 {len(selected_compare_ids)} 个")
-    if "analysis_compare_open" not in st.session_state:
-        st.session_state["analysis_compare_open"] = False
-    if toolbar3.button("打开对比 Drawer"):
-        st.session_state["analysis_compare_open"] = True
+    mode, effective_compare_ids = resolve_analysis_workspace_mode(
+        selected_result_id=detail_result_id,
+        compare_queue_ids=[str(x) for x in selected_compare_ids],
+        available_result_ids=[str(x) for x in options],
+        has_missing_state=bool(query_result_id and str(query_result_id) not in set(options)),
+    )
+    toolbar3.markdown(f"已选 {len(effective_compare_ids)} 个")
 
-    if st.session_state.get("analysis_compare_open", False):
+    if mode == "compare":
         render_compare_drawer(
             st=st,
-            selected_result_ids=[str(x) for x in selected_compare_ids],
+            selected_result_ids=[str(x) for x in effective_compare_ids],
             result_row_map=row_map,
             load_detail_artifacts=load_detail_artifacts,
             build_comparison_summary=build_comparison_summary,
             build_metric_wide_dataframe=build_metric_wide_dataframe,
             build_quantile_returns_chart_df=build_quantile_returns_chart_df,
         )
-        if st.button("关闭对比 Drawer"):
-            st.session_state["analysis_compare_open"] = False
+        if len(selected_compare_ids) > 6:
+            st.warning("最多比较 6 个结果，已按前 6 个处理。")
+        return
+    if mode == "missing":
+        st.warning("缺失状态: 资源不存在或结果不可用。")
+        st.caption("请调整筛选参数，或到任务中心创建评估任务。")
+        return
+    if mode == "preload":
+        st.info("候选池总览：请从左侧结果流选择一个结果查看详情，或加入比较队列进入对比态。")
+        return
+
+    if mode == "detail":
         render_detail_page(
             st_module=st,
             index=index,
@@ -237,12 +282,3 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
             all_rows=all_rows,
             api=api,
         )
-        return
-
-    render_detail_page(
-        st_module=st,
-        index=index,
-        selected_record=row_map.get(str(detail_result_id)),
-        all_rows=all_rows,
-        api=api,
-    )
