@@ -34,6 +34,8 @@ def test_ui_theme_injection_contains_workspace_shell_classes():
     assert "analysis-context-strip" in text
     assert "analysis-toolbar-strip" in text
     assert "task-management-header-strip" in text
+    assert "qfrf-term-help-tooltip" in text
+    assert "transition-delay: 0.2s" in text
 
 
 def test_research_panel_main_calls_theme_injection_and_keeps_two_pages(monkeypatch):
@@ -53,15 +55,17 @@ def test_research_panel_main_calls_theme_injection_and_keeps_two_pages(monkeypat
             self.query_params = {}
             self.session_state = {}
             self.page_options = []
+            self.titles = []
+            self.captions = []
 
         def set_page_config(self, **kwargs):
             return None
 
         def title(self, body: str):
-            return None
+            self.titles.append(str(body))
 
         def caption(self, body: str):
-            return None
+            self.captions.append(str(body))
 
         def selectbox(self, label: str, options, index: int = 0):
             self.page_options = list(options)
@@ -76,4 +80,6 @@ def test_research_panel_main_calls_theme_injection_and_keeps_two_pages(monkeypat
 
     module.main()
     assert called["theme"] == 1
+    assert fake_st.titles == ["因子看板"]
+    assert "V0.1" in fake_st.captions
     assert fake_st.page_options == ["因子分析", "评估任务管理"]

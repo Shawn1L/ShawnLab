@@ -203,6 +203,9 @@ class _FakeColumn:
     def __init__(self, st: "_FakeStreamlit"):
         self._st = st
 
+    def __getattr__(self, name: str):
+        return getattr(self._st, name)
+
     def selectbox(self, label: str, options, index: int = 0, format_func=None):
         return self._st.selectbox(label, options, index=index)
 
@@ -224,8 +227,8 @@ class _FakeColumn:
     def markdown(self, body: str):
         self._st.markdown(body)
 
-    def button(self, label: str):
-        return self._st.button(label)
+    def button(self, label: str, key: str | None = None, help: str | None = None):
+        return self._st.button(label, key=key, help=help)
 
     def info(self, body: str):
         self._st.info(body)
@@ -244,6 +247,12 @@ class _FakeSidebar:
     def button(self, label: str):
         return bool(self._st.widget_values.get(label, False))
 
+    def radio(self, label: str, options, index: int = 0):
+        opts = list(options)
+        default = opts[index] if opts else None
+        value = self._st.widget_values.get(label, self._st.widget_values.get("页面", default))
+        return value if value in opts else default
+
 
 class _FakeStreamlit:
     def __init__(self, widget_values: dict[str, Any] | None = None, query_params: dict[str, Any] | None = None):
@@ -256,6 +265,9 @@ class _FakeStreamlit:
         self.infos: list[str] = []
         self.warnings: list[str] = []
         self.metrics: list[tuple[str, Any]] = []
+        self.markdowns: list[str] = []
+        self.button_labels: list[str] = []
+        self.button_keys: list[str] = []
 
     def set_page_config(self, **kwargs):
         return None
@@ -270,7 +282,7 @@ class _FakeStreamlit:
         return None
 
     def markdown(self, body: str):
-        return None
+        self.markdowns.append(str(body))
 
     def info(self, body: str):
         self.infos.append(str(body))
@@ -278,8 +290,9 @@ class _FakeStreamlit:
     def warning(self, body: str):
         self.warnings.append(str(body))
 
-    def columns(self, n: int):
-        return [_FakeColumn(self) for _ in range(int(n))]
+    def columns(self, n):
+        count = int(n) if isinstance(n, int) else len(list(n))
+        return [_FakeColumn(self) for _ in range(count)]
 
     def dataframe(self, data, **kwargs):
         if isinstance(data, pd.DataFrame):
@@ -296,7 +309,11 @@ class _FakeStreamlit:
     def code(self, body: str):
         return None
 
-    def button(self, label: str):
+    def button(self, label: str, key: str | None = None, help: str | None = None):
+        self.button_labels.append(str(label))
+        if key is not None:
+            self.button_keys.append(str(key))
+            return bool(self.widget_values.get(str(key), self.widget_values.get(label, False)))
         return bool(self.widget_values.get(label, False))
 
     def selectbox(self, label: str, options, index: int = 0, format_func=None):
@@ -344,7 +361,7 @@ def test_phase2_overview_shows_only_8_required_columns(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "因子分析",
+            "工作区": "因子分析",
             "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
             "因子": [],
             "label": [],
@@ -361,25 +378,21 @@ def test_phase2_overview_shows_only_8_required_columns(monkeypatch):
     monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: _TestTaskCenter())
 
     module.main()
-
-    overview = fake_st.dataframes[0]
-    assert overview.columns.tolist() == [
-        "factor_name",
-        "label_name",
-        "date_range",
-        "ic_ir",
-        "mean_ic",
-        "spread_ir",
-        "avg_daily_coverage",
-        "valid_days",
-    ]
+    compare_buttons = [x for x in fake_st.button_keys if str(x).startswith("compare_toggle:")]
+    assert set(compare_buttons) == {
+        "compare_toggle:visible_low",
+        "compare_toggle:visible_high",
+        "compare_toggle:label10_only",
+    }
+    assert set(fake_st.button_labels).issuperset({"□"})
+    assert not any("对比切换" in x for x in fake_st.markdowns)
 
 
 def test_phase2_label_filter_keeps_first_screen_minimal(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "因子分析",
+            "工作区": "因子分析",
             "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
             "因子": [],
             "label": ["label_fwd_10"],
@@ -396,15 +409,15 @@ def test_phase2_label_filter_keeps_first_screen_minimal(monkeypatch):
     monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: _TestTaskCenter())
 
     module.main()
-    overview = fake_st.dataframes[0]
-    assert overview["label_name"].unique().tolist() == ["label_fwd_10"]
+    compare_buttons = [x for x in fake_st.button_keys if str(x).startswith("compare_toggle:")]
+    assert compare_buttons == ["compare_toggle:label10_only"]
 
 
 def test_phase2_compare_drawer_from_checked_rows(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "因子分析",
+            "工作区": "因子分析",
             "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
             "因子": [],
             "label": [],
@@ -412,8 +425,8 @@ def test_phase2_compare_drawer_from_checked_rows(monkeypatch):
             "低覆盖率处理": "gray",
             "Coverage阈值": 0.0,
             "最小有效天数": 0,
-            "勾选对比结果（2-6）": ["visible_high", "visible_low"],
-            "打开对比 Drawer": True,
+            "compare_toggle:visible_high": True,
+            "compare_toggle:visible_low": True,
         }
     )
     monkeypatch.setattr(module, "st", fake_st)
@@ -433,7 +446,7 @@ def test_phase2_compare_drawer_from_checked_rows(monkeypatch):
 def test_phase2_task_management_route_kept_intact(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
-        widget_values={"页面": "评估任务管理"},
+        widget_values={"工作区": "评估任务管理"},
         query_params={"page": "评估任务管理"},
     )
     monkeypatch.setattr(module, "st", fake_st)
@@ -450,7 +463,7 @@ def test_phase2_search_filter_applies_to_overview(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "因子分析",
+            "工作区": "因子分析",
             "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
             "因子": [],
             "label": [],
@@ -468,8 +481,8 @@ def test_phase2_search_filter_applies_to_overview(monkeypatch):
     monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: _TestTaskCenter())
 
     module.main()
-    overview = fake_st.dataframes[0]
-    assert overview["label_name"].unique().tolist() == ["label_fwd_10"]
+    compare_buttons = [x for x in fake_st.button_keys if str(x).startswith("compare_toggle:")]
+    assert compare_buttons == ["compare_toggle:label10_only"]
     assert fake_st.query_params.get("search") == "label_fwd_10"
 
 
@@ -477,7 +490,7 @@ def test_phase2_compare_drawer_warns_when_less_than_two_selected(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "因子分析",
+            "工作区": "因子分析",
             "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
             "因子": [],
             "label": [],
@@ -485,8 +498,8 @@ def test_phase2_compare_drawer_warns_when_less_than_two_selected(monkeypatch):
             "低覆盖率处理": "gray",
             "Coverage阈值": 0.0,
             "最小有效天数": 0,
-            "勾选对比结果（2-6）": ["visible_high"],
-            "打开对比 Drawer": True,
+            "打开对比画布": True,
+            "compare_toggle:visible_high": True,
         }
     )
     monkeypatch.setattr(module, "st", fake_st)
@@ -505,7 +518,7 @@ def test_phase2_compare_drawer_caps_selection_to_six(monkeypatch):
     selected_ids = [f"r{i}" for i in range(7)]
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "因子分析",
+            "工作区": "因子分析",
             "时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
             "因子": [],
             "label": [],
@@ -513,8 +526,13 @@ def test_phase2_compare_drawer_caps_selection_to_six(monkeypatch):
             "低覆盖率处理": "gray",
             "Coverage阈值": 0.0,
             "最小有效天数": 0,
-            "勾选对比结果（2-6）": selected_ids,
-            "打开对比 Drawer": True,
+            "compare_toggle:r0": True,
+            "compare_toggle:r1": True,
+            "compare_toggle:r2": True,
+            "compare_toggle:r3": True,
+            "compare_toggle:r4": True,
+            "compare_toggle:r5": True,
+            "compare_toggle:r6": True,
         }
     )
     monkeypatch.setattr(module, "st", fake_st)
@@ -533,7 +551,7 @@ def test_phase2_quantile_compare_uses_stable_labels_for_duplicate_factor_name(mo
     module = _load_module()
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "因子分析",
+            "工作区": "因子分析",
             "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
             "因子": [],
             "label": [],
@@ -541,8 +559,8 @@ def test_phase2_quantile_compare_uses_stable_labels_for_duplicate_factor_name(mo
             "低覆盖率处理": "gray",
             "Coverage阈值": 0.0,
             "最小有效天数": 0,
-            "勾选对比结果（2-6）": ["ret10_b", "ret10_a"],
-            "打开对比 Drawer": True,
+            "compare_toggle:ret10_b": True,
+            "compare_toggle:ret10_a": True,
         }
     )
     monkeypatch.setattr(module, "st", fake_st)
@@ -562,7 +580,7 @@ def test_phase2_close_drawer_keeps_filter_state(monkeypatch):
     module = _load_module()
     fake_st = _FakeStreamlit(
         widget_values={
-            "页面": "因子分析",
+            "工作区": "因子分析",
             "时间区间": (date(2025, 1, 1), date(2025, 2, 28)),
             "因子": ["ret_20"],
             "label": ["label_fwd_5"],
@@ -570,9 +588,9 @@ def test_phase2_close_drawer_keeps_filter_state(monkeypatch):
             "低覆盖率处理": "hide",
             "Coverage阈值": 0.7,
             "最小有效天数": 0,
-            "勾选对比结果（2-6）": ["visible_high", "visible_low"],
-            "打开对比 Drawer": True,
-            "关闭对比 Drawer": True,
+            "compare_toggle:visible_high": True,
+            "compare_toggle:visible_low": True,
+            "关闭对比画布": True,
         }
     )
     monkeypatch.setattr(module, "st", fake_st)

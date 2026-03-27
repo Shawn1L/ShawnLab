@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+from qfrf.panel.presentation import format_metric_value, render_html_markdown, term_with_help
 
 
 def _is_legacy_row(row: dict[str, object]) -> bool:
@@ -64,12 +65,14 @@ def _missing_status(
 def render_detail_page(
     *,
     st_module: Any,
+    state_module: Any | None = None,
     index: dict[str, object],
     selected_record: dict[str, object] | None,
     all_rows: list[dict[str, object]],
     api: Any,
 ) -> None:
     st = st_module
+    state = state_module if state_module is not None else st_module
     if not isinstance(selected_record, dict):
         st.info("请先从结果表选择一个结果。")
         return
@@ -88,6 +91,7 @@ def render_detail_page(
     versions_for_group = api.versions_for_group
 
     context = build_detail_context(selected_record)
+    render_html_markdown(st, '<div id="detail-analysis"></div>')
     st.markdown("### 详情分析")
     st.markdown(
         f"`{context.get('factor_name','')}` | "
@@ -218,8 +222,9 @@ def render_detail_page(
 
     if isinstance(active, dict):
         active_id = str(active.get("result_id", ""))
-        if str(st.query_params.get("result_id", "")) != active_id:
-            st.query_params["result_id"] = active_id
+        query_params = getattr(state, "query_params", None)
+        if hasattr(query_params, "get") and str(query_params.get("result_id", "")) != active_id:
+            query_params["result_id"] = active_id
         if _is_legacy_row(active):
             st.warning("当前结果为 legacy 预处理上下文。")
     else:
@@ -227,14 +232,16 @@ def render_detail_page(
         if status_detail:
             st.caption(status_detail)
         if st.button("去任务中心创建"):
-            st.query_params["page"] = "评估任务管理"
-            st.query_params["task_create_type"] = "single_eval"
-            st.query_params["task_source"] = "detail_page"
-            st.query_params["task_factor_name"] = str(factor_name)
-            st.query_params["task_label_name"] = str(label_name)
-            st.query_params["task_start_date"] = str(start_date)
-            st.query_params["task_end_date"] = str(end_date)
-            st.query_params["task_n_quantiles"] = str(int(n_quantiles))
+            query_params = getattr(state, "query_params", None)
+            if hasattr(query_params, "__setitem__"):
+                query_params["page"] = "评估任务管理"
+                query_params["task_create_type"] = "single_eval"
+                query_params["task_source"] = "detail_page"
+                query_params["task_factor_name"] = str(factor_name)
+                query_params["task_label_name"] = str(label_name)
+                query_params["task_start_date"] = str(start_date)
+                query_params["task_end_date"] = str(end_date)
+                query_params["task_n_quantiles"] = str(int(n_quantiles))
         return
 
     metrics = active.get("summary_metrics", {})
@@ -250,10 +257,14 @@ def render_detail_page(
 
     def _render_overview() -> None:
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("IC IR", metrics.get("ic_ir", "-"))
-        c2.metric("Mean IC", metrics.get("mean_ic", "-"))
-        c3.metric("Spread IR", metrics.get("spread_ir", "-"))
-        c4.metric("Avg Coverage", metrics.get("avg_daily_coverage", "-"))
+        render_html_markdown(c1, term_with_help("IC IR", "IC IR"))
+        c1.metric("", format_metric_value("ic_ir", metrics.get("ic_ir", "")))
+        render_html_markdown(c2, term_with_help("Mean IC", "Mean IC"))
+        c2.metric("", format_metric_value("mean_ic", metrics.get("mean_ic", "")))
+        render_html_markdown(c3, term_with_help("Spread IR", "Spread IR"))
+        c3.metric("", format_metric_value("spread_ir", metrics.get("spread_ir", "")))
+        render_html_markdown(c4, term_with_help("Avg Coverage", "Coverage"))
+        c4.metric("", format_metric_value("avg_daily_coverage", metrics.get("avg_daily_coverage", "")))
         st.markdown(
             f"当前参数: `{factor_name}` | `{label_name}` | `{start_date}~{end_date}` | `q={int(n_quantiles)}`"
         )
@@ -270,23 +281,23 @@ def render_detail_page(
         spread_df = build_spread_chart_df(artifacts.get("daily_spread"))
         coverage_df = build_coverage_timeline_df(artifacts.get("daily_load_stats"))
         c1, c2 = st.columns(2)
-        c1.markdown("**Rolling IC**")
+        render_html_markdown(c1, f"**{term_with_help('Rolling IC', 'Rolling IC')}**")
         if rolling_df.empty:
             c1.info(missing_artifact_message("rolling_ic.parquet"))
         else:
             c1.line_chart(rolling_df.set_index("trade_date"))
-        c2.markdown("**Quantile Returns**")
+        render_html_markdown(c2, f"**{term_with_help('Quantile Returns', 'Quantile Returns')}**")
         if quantile_df.empty:
             c2.info(missing_artifact_message("daily_quantile_returns.parquet"))
         else:
             c2.line_chart(quantile_df.set_index("trade_date"))
         c3, c4 = st.columns(2)
-        c3.markdown("**Spread**")
+        render_html_markdown(c3, f"**{term_with_help('Spread', 'Spread')}**")
         if spread_df.empty:
             c3.info(missing_artifact_message("daily_spread.parquet"))
         else:
             c3.line_chart(spread_df.set_index("trade_date"))
-        c4.markdown("**Coverage Timeline**")
+        render_html_markdown(c4, f"**{term_with_help('Coverage Timeline', 'Coverage')}**")
         if coverage_df.empty:
             c4.info(missing_artifact_message("daily_load_stats.parquet"))
         else:

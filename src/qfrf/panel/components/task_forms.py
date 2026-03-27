@@ -8,6 +8,8 @@ _TASK_TYPE_SELECTBOX_KEY = "task_create_type_selectbox"
 
 
 def _qp_get(query_params: Any, key: str) -> str:
+    if not hasattr(query_params, "get"):
+        return ""
     value = query_params.get(key)
     if isinstance(value, list):
         return str(value[0]) if value else ""
@@ -57,7 +59,15 @@ def _selectbox_with_optional_key(*, st_module: Any, label: str, options: list[st
         return str(st_module.selectbox(label, options=options, index=index))
 
 
-def _notify_task_submission(*, st_module: Any, center: Any, task: dict[str, object], reused: str | None, created_message: str) -> None:
+def _notify_task_submission(
+    *,
+    st_module: Any,
+    state_module: Any | None,
+    center: Any,
+    task: dict[str, object],
+    reused: str | None,
+    created_message: str,
+) -> None:
     if reused == "running":
         st_module.info(f"命中运行中任务，已复用: {task.get('task_id')}")
     elif reused == "success":
@@ -66,13 +76,15 @@ def _notify_task_submission(*, st_module: Any, center: Any, task: dict[str, obje
         st_module.info(f"{created_message}: {task.get('task_id')}")
     center.tick()
     task_id = str(task.get("task_id", ""))
-    if task_id:
-        st_module.query_params["task_id"] = task_id
+    state_query_params = getattr(state_module if state_module is not None else st_module, "query_params", {})
+    if task_id and hasattr(state_query_params, "__setitem__"):
+        state_query_params["task_id"] = task_id
 
 
 def _render_single_eval_form(
     *,
     st_module: Any,
+    state_module: Any | None,
     center: Any,
     context: dict[str, object],
     prefill_factor: str,
@@ -159,6 +171,7 @@ def _render_single_eval_form(
     )
     _notify_task_submission(
         st_module=st_module,
+        state_module=state_module,
         center=center,
         task=task,
         reused=reused,
@@ -169,6 +182,7 @@ def _render_single_eval_form(
 def _render_batch_eval_form(
     *,
     st_module: Any,
+    state_module: Any | None,
     center: Any,
     context: dict[str, object],
     prefill_factor: str,
@@ -258,6 +272,7 @@ def _render_batch_eval_form(
     )
     _notify_task_submission(
         st_module=st_module,
+        state_module=state_module,
         center=center,
         task=task,
         reused=reused,
@@ -268,6 +283,7 @@ def _render_batch_eval_form(
 def _render_coverage_form(
     *,
     st_module: Any,
+    state_module: Any | None,
     center: Any,
     prefill_start: str,
     prefill_end: str,
@@ -303,6 +319,7 @@ def _render_coverage_form(
     )
     _notify_task_submission(
         st_module=st_module,
+        state_module=state_module,
         center=center,
         task=task,
         reused=reused,
@@ -313,11 +330,13 @@ def _render_coverage_form(
 def render_task_creation_forms(
     *,
     st_module: Any,
+    state_module: Any | None = None,
     center: Any,
     api: Any,
     artifacts_root: str,
 ) -> None:
-    query_params = getattr(st_module, "query_params", {})
+    state = state_module if state_module is not None else st_module
+    query_params = getattr(state, "query_params", {})
     prefill_factor = _qp_get(query_params, "task_factor_name")
     prefill_label = _qp_get(query_params, "task_label_name")
     prefill_start = _safe_date_text(_qp_get(query_params, "task_start_date"))
@@ -362,7 +381,7 @@ def render_task_creation_forms(
     query_type = _qp_get(query_params, "task_create_type")
     task_type_key = query_type if query_type in set(task_type_label_map.keys()) else "single_eval"
     task_type_default = task_type_label_map.get(task_type_key, task_type_label_map["single_eval"])
-    session_state = getattr(st_module, "session_state", None)
+    session_state = getattr(state, "session_state", None)
     if isinstance(session_state, dict):
         state_value = str(session_state.get(_TASK_TYPE_SELECTBOX_KEY, ""))
         if state_value in set(task_type_options):
@@ -401,12 +420,13 @@ def render_task_creation_forms(
         if isinstance(session_state, dict):
             session_state[_TASK_TYPE_SELECTBOX_KEY] = str(selected_label)
 
-    if str(query_params.get("task_create_type", "")) != str(selected_key):
+    if hasattr(query_params, "get") and str(query_params.get("task_create_type", "")) != str(selected_key):
         query_params["task_create_type"] = str(selected_key)
 
     if selected_key == "single_eval":
         _render_single_eval_form(
             st_module=st_module,
+            state_module=state,
             center=center,
             context=context,
             prefill_factor=prefill_factor,
@@ -425,6 +445,7 @@ def render_task_creation_forms(
     if selected_key == "batch_eval":
         _render_batch_eval_form(
             st_module=st_module,
+            state_module=state,
             center=center,
             context=context,
             prefill_factor=prefill_factor,
@@ -442,6 +463,7 @@ def render_task_creation_forms(
         return
     _render_coverage_form(
         st_module=st_module,
+        state_module=state,
         center=center,
         prefill_start=prefill_start,
         prefill_end=prefill_end,

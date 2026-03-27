@@ -48,9 +48,11 @@ def _task_date_range_cell(task: dict[str, Any]) -> str:
 def render_task_monitor_table(
     *,
     st_module: Any,
+    state_module: Any | None = None,
     center: Any,
     selected_task_id: str | None = None,
 ) -> None:
+    state = state_module if state_module is not None else st_module
     ctl1, ctl2 = st_module.columns(2)
     max_c = int(ctl1.number_input("并发上限", min_value=1, max_value=8, value=int(center.max_concurrent), step=1))
     center.set_max_concurrent(max_c)
@@ -95,8 +97,9 @@ def render_task_monitor_table(
     selected_id = str(selected_task_id or "")
     selected_index = options.index(selected_id) if selected_id in options else 0
     selected_task_id_now = st_module.selectbox("查看任务详情", options=options, index=selected_index)
-    if str(st_module.query_params.get("task_id", "")) != str(selected_task_id_now):
-        st_module.query_params["task_id"] = str(selected_task_id_now)
+    state_query_params = getattr(state, "query_params", {})
+    if hasattr(state_query_params, "get") and str(state_query_params.get("task_id", "")) != str(selected_task_id_now):
+        state_query_params["task_id"] = str(selected_task_id_now)
     task = center.get_task(selected_task_id_now)
     if not isinstance(task, dict):
         return
@@ -116,8 +119,8 @@ def render_task_monitor_table(
             if isinstance(retried, dict):
                 st_module.info(f"已创建重试任务: {retried.get('task_id')}")
                 retried_task_id = str(retried.get("task_id", "")).strip()
-                if retried_task_id:
-                    st_module.query_params["task_id"] = retried_task_id
+                if retried_task_id and hasattr(state_query_params, "__setitem__"):
+                    state_query_params["task_id"] = retried_task_id
                 center.tick()
             else:
                 st_module.warning("重试失败：未找到任务。")

@@ -52,8 +52,10 @@ def test_format_dataframe_for_display():
 
 def test_term_with_help_contains_hover_mark():
     text = term_with_help("IC IR", "IC IR")
-    assert "border-radius:50%" in text
-    assert "title=" in text
+    assert "qfrf-term-help-icon" in text
+    assert "qfrf-term-help-tooltip" in text
+    assert "IC 的均值/标准差" in text
+    assert "0.10~0.30" in text
 
 
 def test_resolve_color_scope_warns_when_exceeds_limit():

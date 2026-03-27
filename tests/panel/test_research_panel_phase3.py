@@ -121,6 +121,9 @@ class _FakeColumn:
     def __init__(self, st: "_FakeStreamlit"):
         self._st = st
 
+    def __getattr__(self, name: str):
+        return getattr(self._st, name)
+
     def selectbox(self, label: str, options, index: int = 0, format_func=None, key: str | None = None):
         return self._st.selectbox(label, options, index=index, key=key)
 
@@ -165,6 +168,12 @@ class _FakeSidebar:
     def button(self, label: str):
         return bool(self._st.widget_values.get(label, False))
 
+    def radio(self, label: str, options, index: int = 0):
+        opts = list(options)
+        default = opts[index] if opts else None
+        value = self._st.widget_values.get(label, self._st.widget_values.get("页面", default))
+        return value if value in opts else default
+
 
 class _FakeStreamlit:
     def __init__(self, *, widget_values: dict[str, Any] | None = None, query_params: dict[str, Any] | None = None):
@@ -178,6 +187,7 @@ class _FakeStreamlit:
         self.line_charts: list[Any] = []
         self.dataframes: list[pd.DataFrame] = []
         self.tab_labels: list[str] = []
+        self.selectbox_labels: list[str] = []
 
     def set_page_config(self, **kwargs):
         return None
@@ -215,8 +225,9 @@ class _FakeStreamlit:
     def code(self, body: str):
         return None
 
-    def columns(self, n: int):
-        return [_FakeColumn(self) for _ in range(int(n))]
+    def columns(self, n):
+        count = int(n) if isinstance(n, int) else len(list(n))
+        return [_FakeColumn(self) for _ in range(count)]
 
     def tabs(self, labels):
         self.tab_labels = [str(x) for x in labels]
@@ -226,6 +237,7 @@ class _FakeStreamlit:
         return bool(self.widget_values.get(label, False))
 
     def selectbox(self, label: str, options, index: int = 0, format_func=None, key: str | None = None):
+        self.selectbox_labels.append(str(label))
         opts = list(options)
         default = opts[index] if opts else None
         if key and str(key) in self.session_state:
@@ -293,6 +305,32 @@ def test_phase3_detail_has_three_tabs(monkeypatch):
 
     module.main()
     assert fake_st.tab_labels == ["概览", "表现分析", "高级分析"]
+
+
+def test_phase3_defaults_to_highest_ic_ir_without_detail_selectbox(monkeypatch):
+    module = _load_module()
+    fake_st = _FakeStreamlit(
+        widget_values={
+            "页面": "因子分析",
+            "时间区间": (date(2025, 1, 1), date(2025, 1, 31)),
+            "因子": [],
+            "label": [],
+            "排序指标": "ic_ir",
+            "低覆盖率处理": "gray",
+            "Coverage阈值": 0.0,
+            "最小有效天数": 0,
+        }
+    )
+    monkeypatch.setattr(module, "st", fake_st)
+    monkeypatch.setattr(module, "load_factor_result_index", lambda **kwargs: _index_payload())
+    monkeypatch.setattr(module, "latest_factor_results", lambda payload: payload["factor_results"])
+    monkeypatch.setattr(module, "load_detail_artifacts", lambda record: _mock_detail_artifacts())
+    monkeypatch.setattr(module, "_task_center_for_root", lambda artifacts_root: _TestTaskCenter())
+
+    module.main()
+
+    assert fake_st.query_params.get("result_id") == "r2"
+    assert "点击行进入详情（兼容模式）" not in fake_st.selectbox_labels
 
 
 def test_phase3_param_hit_auto_switches_result(monkeypatch):

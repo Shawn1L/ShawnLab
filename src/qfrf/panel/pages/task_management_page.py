@@ -23,23 +23,27 @@ def render_task_management_page(
         label = str(query_params.get("task_label_name", "") or "-")
         st_module.info(f"来源上下文: source={source} | factor={factor} | label={label}")
     try:
-        left_col, right_col = st_module.columns([2, 3])
+        left_col, right_col = st_module.columns([3, 2])
     except Exception:
         left_col, right_col = st_module.columns(2)
 
     left_col.markdown("### 任务流")
     render_task_monitor_table(
-        st_module=st_module,
+        st_module=left_col,
+        state_module=st_module,
         center=center,
         selected_task_id=selected_task_id,
     )
 
     right_col.markdown("### 任务工作区")
+    if right_col.button("Refresh Index"):
+        st_module.session_state["panel_refresh_index_requested"] = True
     if api is None:
-        st_module.info("新建任务表单能力未加载。")
+        right_col.info("新建任务表单能力未加载。")
         return
     render_task_creation_forms(
-        st_module=st_module,
+        st_module=right_col,
+        state_module=st_module,
         center=center,
         api=api,
         artifacts_root=artifacts_root,

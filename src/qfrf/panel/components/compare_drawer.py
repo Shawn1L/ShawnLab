@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import pandas as pd
+from qfrf.panel.presentation import render_html_markdown, term_with_help
 
 
 def _resolve_selected_records(
@@ -63,7 +64,7 @@ def render_compare_drawer(
         if rid:
             artifacts_by_id[rid] = load_detail_artifacts(rec)
 
-    st.markdown("**Rolling IC**")
+    render_html_markdown(st, f"**{term_with_help('Rolling IC', 'Rolling IC')}**")
     rolling_wide = build_metric_wide_dataframe(
         selected_records,
         artifacts_by_id,
@@ -74,7 +75,7 @@ def render_compare_drawer(
     else:
         st.line_chart(rolling_wide.set_index("trade_date"))
 
-    st.markdown("**Quantile Returns**")
+    render_html_markdown(st, f"**{term_with_help('Quantile Returns', 'Quantile Returns')}**")
     quantile_wide = pd.DataFrame(columns=["trade_date"])
     used_quantile_labels: set[str] = set()
     for rec in selected_records:
@@ -105,7 +106,7 @@ def render_compare_drawer(
     else:
         st.line_chart(quantile_wide.set_index("trade_date"))
 
-    st.markdown("**Spread**")
+    render_html_markdown(st, f"**{term_with_help('Spread', 'Spread')}**")
     spread_wide = build_metric_wide_dataframe(
         selected_records,
         artifacts_by_id,

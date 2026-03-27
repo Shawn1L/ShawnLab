@@ -13,8 +13,10 @@ class _FakeStreamlit:
         self.warnings: list[str] = []
         self.dataframes: list[pd.DataFrame] = []
         self.line_charts: list[Any] = []
+        self.markdowns: list[str] = []
 
-    def markdown(self, body: str):
+    def markdown(self, body: str, **kwargs):
+        self.markdowns.append(str(body))
         return None
 
     def info(self, body: str):
@@ -121,3 +123,6 @@ def test_compare_canvas_renders_summary_and_three_core_charts():
     assert result.get("rendered") is True
     assert len(st.dataframes) >= 1
     assert len(st.line_charts) >= 3
+    text = "\n".join(st.markdowns)
+    assert "qfrf-term-help-icon" in text
+    assert "Rolling IC" in text

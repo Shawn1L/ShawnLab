@@ -55,15 +55,15 @@ TERM_GLOSSARY: dict[str, str] = {
     "分组数": "按因子值切分的分位组数量。",
     "IC": "因子值与未来收益的截面相关系数。",
     "Rank IC": "基于秩相关的 IC，更稳健地反映单调关系。",
-    "IC IR": "IC 的均值/标准差，反映稳定性。",
-    "Mean IC": "样本期内 IC 的平均值。",
-    "Rolling IC": "滚动窗口下的 IC 均值变化。",
+    "IC IR": "IC 的均值/标准差，反映稳定性。通常 >0.30 可视为较稳健，0.10~0.30 为一般，<0.10 偏弱；若为负值，通常说明方向可能失效或不稳定。",
+    "Mean IC": "样本期内 IC 的平均值，反映因子平均预测方向。绝对值越大越好；接近 0 说明预测能力弱，若长期为负通常要检查排序方向或因子定义。",
+    "Rolling IC": "滚动窗口下的 IC 均值变化，用于看稳定性是否随时间漂移。长期稳定在 0 上方更理想；频繁穿越 0 或波动很大，通常说明稳定性不足。",
     "Spread": "高分组与低分组收益差。",
-    "Spread IR": "Spread 的均值/标准差。",
+    "Spread IR": "Spread 的均值/标准差，衡量多空分组收益差的稳定性。通常 >0.30 较好，0.10~0.30 一般，<0.10 偏弱；若长期为负，通常说明分组排序方向存在问题。",
     "Quantile": "按因子排序后分位桶。",
     "Quantile Returns": "各分位组的收益序列。",
     "Monotonicity Score": "分位收益随分位变化的单调程度评分。",
-    "Coverage": "有效样本覆盖率。",
+    "Coverage": "有效样本覆盖率，越高说明可参与评估的样本越完整。通常 >80% 较理想，50%~80% 需结合业务判断，过低会显著削弱结果可信度。",
     "Valid Days": "满足评估条件的有效交易日数量。",
     "Factor Distribution": "因子值在样本中的分布特征。",
     "IC Histogram": "IC 的频次分布图。",
@@ -179,14 +179,26 @@ def term_with_help(label: str, term_key: str) -> str:
     tip = TERM_GLOSSARY.get(term_key, "")
     if not tip:
         return label
-    safe_tip = tip.replace('"', "'")
-    return (
-        f"{label} "
-        f"<span title=\"{safe_tip}\" "
-        f"style=\"display:inline-flex;align-items:center;justify-content:center;"
-        f"width:14px;height:14px;border-radius:50%;background:#d0d0d0;color:#4a4a4a;"
-        f"font-size:10px;font-weight:600;line-height:14px;vertical-align:middle;\">?</span>"
+    safe_tip = (
+        tip.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
     )
+    return (
+        f"<span class=\"qfrf-term-label\">{label}</span>"
+        f"<span class=\"qfrf-term-help\" tabindex=\"0\">"
+        f"<span class=\"qfrf-term-help-icon\">?</span>"
+        f"<span class=\"qfrf-term-help-tooltip\">{safe_tip}</span>"
+        f"</span>"
+    )
+
+
+def render_html_markdown(st_module: Any, body: str) -> None:
+    try:
+        st_module.markdown(body, unsafe_allow_html=True)
+    except TypeError:
+        st_module.markdown(body)
 
 
 def build_term_catalog_markdown(term_keys: list[str]) -> str:

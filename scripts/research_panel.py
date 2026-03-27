@@ -343,6 +343,22 @@ def _query_page_matches_selected(query_value: str | None, selected_page: str) ->
     return _normalize_main_page(query_value) == _normalize_main_page(selected_page)
 
 
+def _render_main_workspace_nav(*, page_query_raw: str | None) -> str:
+    page_options = [_PAGE_ANALYSIS, _PAGE_TASK_MANAGEMENT]
+    default_page = _normalize_main_page(page_query_raw)
+    default_index = page_options.index(default_page) if default_page in page_options else 0
+    sidebar = getattr(st, "sidebar", None)
+    selected = default_page
+    if sidebar is not None and hasattr(sidebar, "radio"):
+        selected = str(sidebar.radio("工作区", options=page_options, index=default_index))
+    else:
+        selected = str(st.selectbox("工作区", options=page_options, index=default_index))
+    normalized = _normalize_main_page(selected)
+    if not _query_page_matches_selected(page_query_raw, normalized):
+        st.query_params["page"] = str(normalized)
+    return normalized
+
+
 def _redirect_to_task_center(task_id: str | object) -> None:
     tid = str(task_id or "").strip()
     if not tid:
@@ -1047,12 +1063,13 @@ def _render_advanced_analysis(index: dict[str, object], all_rows: list[dict[str,
 
 
 def main() -> None:
-    st.set_page_config(page_title="Factor Research Panel", layout="wide")
-    st.title("Factor Research Panel (Phase 7)")
+    st.set_page_config(page_title="因子看板", layout="wide")
+    st.title("因子看板")
+    st.caption("V0.1")
     inject_panel_theme(st_module=st)
 
-    artifacts_root = st.sidebar.text_input("Artifacts Root", value="artifacts")
-    refresh = st.sidebar.button("Refresh Index")
+    artifacts_root = "artifacts"
+    refresh = bool(st.session_state.pop("panel_refresh_index_requested", False))
     task_center = _task_center_for_root(artifacts_root)
     index = _tick_task_center_and_maybe_refresh_index(
         task_center,
@@ -1069,13 +1086,8 @@ def main() -> None:
         f"backtests={stats.get('backtest_count', 0)} | "
         f"index_generated_at={index.get('generated_at_utc', '')}"
     )
-    page_options = [_PAGE_ANALYSIS, _PAGE_TASK_MANAGEMENT]
     page_query_raw = _query_param_page()
-    page_query = _normalize_main_page(page_query_raw)
-    page_default_index = page_options.index(page_query) if page_query in page_options else 0
-    page = st.selectbox("页面", options=page_options, index=page_default_index)
-    if not _query_page_matches_selected(page_query_raw, page):
-        st.query_params["page"] = str(page)
+    page = _render_main_workspace_nav(page_query_raw=page_query_raw)
     page_api = SimpleNamespace(**globals())
     if page == _PAGE_TASK_MANAGEMENT:
         render_task_management_page(
