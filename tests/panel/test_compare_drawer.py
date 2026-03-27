@@ -87,3 +87,37 @@ def test_compare_drawer_contract_truncates_to_six_and_returns_effective_ids():
     assert result.get("reason") == "rendered"
     assert result.get("effective_result_ids") == selected_ids[:6]
     assert any("最多支持勾选 6 个结果" in msg for msg in st.warnings)
+
+
+def test_compare_canvas_renders_summary_and_three_core_charts():
+    st = _FakeStreamlit()
+    row_map = {
+        "r1": {"result_id": "r1", "factor_name": "ret_10"},
+        "r2": {"result_id": "r2", "factor_name": "ret_20"},
+    }
+
+    def _build_metric_wide_dataframe(recs, artifacts_by_id, metric_key):
+        del recs, artifacts_by_id, metric_key
+        return pd.DataFrame({"trade_date": ["2025-01-02"], "ret_10": [0.1], "ret_20": [0.2]})
+
+    def _load_detail_artifacts(rec):
+        del rec
+        return {
+            "daily_quantile_returns": pd.DataFrame(
+                {"trade_date": ["2025-01-02"], "Q1": [0.1], "Q2": [0.2]}
+            )
+        }
+
+    result = render_compare_drawer(
+        st=st,
+        selected_result_ids=["r1", "r2"],
+        result_row_map=row_map,
+        load_detail_artifacts=_load_detail_artifacts,
+        build_comparison_summary=lambda recs: pd.DataFrame(recs),
+        build_metric_wide_dataframe=_build_metric_wide_dataframe,
+        build_quantile_returns_chart_df=lambda df: df,
+    )
+
+    assert result.get("rendered") is True
+    assert len(st.dataframes) >= 1
+    assert len(st.line_charts) >= 3

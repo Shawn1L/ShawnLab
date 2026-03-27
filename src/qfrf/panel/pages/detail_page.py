@@ -228,6 +228,7 @@ def render_detail_page(
             st.caption(status_detail)
         if st.button("去任务中心创建"):
             st.query_params["page"] = "评估任务管理"
+            st.query_params["task_create_type"] = "single_eval"
             st.query_params["task_source"] = "detail_page"
             st.query_params["task_factor_name"] = str(factor_name)
             st.query_params["task_label_name"] = str(label_name)

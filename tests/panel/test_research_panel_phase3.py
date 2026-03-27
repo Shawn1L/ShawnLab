@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import importlib.util
 from datetime import date
@@ -361,6 +361,7 @@ def test_phase3_missing_status_can_redirect_to_task_management(monkeypatch):
 
     module.main()
     assert fake_st.query_params.get("page") == "评估任务管理"
+    assert fake_st.query_params.get("task_create_type") == "single_eval"
     assert fake_st.query_params.get("task_factor_name") == "ret_10"
 
     fake_st.widget_values.update(
@@ -425,6 +426,7 @@ def test_phase3_invalid_query_result_id_still_keeps_missing_redirect_flow(monkey
 
     module.main()
     assert fake_st.query_params.get("page") == "评估任务管理"
+    assert fake_st.query_params.get("task_create_type") == "single_eval"
     assert fake_st.query_params.get("task_factor_name") == "ret_10"
 
 
@@ -708,3 +710,4 @@ def test_phase5_task_monitor_table_shows_compact_fields(monkeypatch):
         "created_at",
         "actions",
     ]
+

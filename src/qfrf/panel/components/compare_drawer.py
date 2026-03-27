@@ -40,7 +40,7 @@ def render_compare_drawer(
         selected_result_ids=[str(x) for x in selected_result_ids],
         result_row_map=result_row_map,
     )
-    st.markdown("### 对比 Drawer")
+    st.markdown("### 对比画布")
     if len(selected_records) < 2:
         st.info("请至少勾选 2 个结果。")
         return {
