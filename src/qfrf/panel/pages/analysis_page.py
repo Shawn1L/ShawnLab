@@ -8,6 +8,7 @@ from qfrf.panel.components.analysis_workspace import (
     render_analysis_workspace_shell,
 )
 from qfrf.panel.components.compare_drawer import render_compare_drawer
+from qfrf.panel.components.preload_canvas import render_candidate_pool_preload_canvas
 
 
 def resolve_analysis_workspace_mode(
@@ -300,7 +301,13 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
             st.caption("请调整筛选参数，或到任务中心创建评估任务。")
             return
         if mode == "preload":
-            st.info("候选池总览：请从左侧结果流选择一个结果查看详情，或加入比较队列进入对比态。")
+            filter_summary = f"factors={len(selected_factors) or 'all'}, labels={len(selected_labels) or 'all'}, sort={sort_by}"
+            render_candidate_pool_preload_canvas(
+                st_module=st,
+                table_df=table_op_df,
+                filter_summary=filter_summary,
+                pd_module=pd,
+            )
             return
         if mode == "detail":
             render_detail_page(
