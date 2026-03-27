@@ -115,6 +115,9 @@ def render_task_monitor_table(
             retried = center.retry_task(selected_task_id_now)
             if isinstance(retried, dict):
                 st_module.info(f"已创建重试任务: {retried.get('task_id')}")
+                retried_task_id = str(retried.get("task_id", "")).strip()
+                if retried_task_id:
+                    st_module.query_params["task_id"] = retried_task_id
                 center.tick()
             else:
                 st_module.warning("重试失败：未找到任务。")

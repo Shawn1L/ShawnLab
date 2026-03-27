@@ -23,26 +23,32 @@ def render_task_management_page(
     artifacts_root: str = "artifacts",
 ) -> None:
     st_module.subheader("评估任务管理")
-    tabs_fn = getattr(st_module, "tabs", None)
-    if callable(tabs_fn):
-        monitor_tab, create_tab = tabs_fn(["任务监控", "新建任务"])
-    else:
-        monitor_tab, create_tab = _NoopContext(), _NoopContext()
+    st_module.markdown("`task-management-header-strip`")
+    query_params = getattr(st_module, "query_params", {})
+    source = str(query_params.get("task_source", "") or "")
+    if source:
+        factor = str(query_params.get("task_factor_name", "") or "-")
+        label = str(query_params.get("task_label_name", "") or "-")
+        st_module.info(f"来源上下文: source={source} | factor={factor} | label={label}")
+    try:
+        left_col, right_col = st_module.columns([2, 3])
+    except Exception:
+        left_col, right_col = st_module.columns(2)
 
-    with monitor_tab:
-        render_task_monitor_table(
-            st_module=st_module,
-            center=center,
-            selected_task_id=selected_task_id,
-        )
+    left_col.markdown("### 任务流")
+    render_task_monitor_table(
+        st_module=st_module,
+        center=center,
+        selected_task_id=selected_task_id,
+    )
 
-    with create_tab:
-        if api is None:
-            st_module.info("新建任务表单能力未加载。")
-            return
-        render_task_creation_forms(
-            st_module=st_module,
-            center=center,
-            api=api,
-            artifacts_root=artifacts_root,
-        )
+    right_col.markdown("### 任务工作区")
+    if api is None:
+        st_module.info("新建任务表单能力未加载。")
+        return
+    render_task_creation_forms(
+        st_module=st_module,
+        center=center,
+        api=api,
+        artifacts_root=artifacts_root,
+    )
