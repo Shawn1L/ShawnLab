@@ -67,6 +67,7 @@ from qfrf.panel.params import (  # noqa: E402
     find_matching_results,
     validate_task_params,
 )
+from qfrf.panel.ui_theme import inject_panel_theme  # noqa: E402
 from qfrf.panel.pages.analysis_page import render_analysis_page  # noqa: E402
 from qfrf.panel.pages.detail_page import render_detail_page  # noqa: E402
 from qfrf.panel.pages.task_management_page import render_task_management_page  # noqa: E402
@@ -1048,6 +1049,7 @@ def _render_advanced_analysis(index: dict[str, object], all_rows: list[dict[str,
 def main() -> None:
     st.set_page_config(page_title="Factor Research Panel", layout="wide")
     st.title("Factor Research Panel (Phase 7)")
+    inject_panel_theme(st_module=st)
 
     artifacts_root = st.sidebar.text_input("Artifacts Root", value="artifacts")
     refresh = st.sidebar.button("Refresh Index")
