@@ -9,6 +9,7 @@ from qfrf.panel.components.analysis_workspace import (
 )
 from qfrf.panel.components.compare_drawer import render_compare_drawer
 from qfrf.panel.components.preload_canvas import render_candidate_pool_preload_canvas
+from qfrf.panel.components.result_stream import build_result_stream_view, normalize_compare_queue
 
 
 def resolve_analysis_workspace_mode(
@@ -256,6 +257,11 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
         options=options,
         default=[x for x in compare_default if x in options],
     )
+    normalized_compare_ids, compare_truncated = normalize_compare_queue(
+        compare_queue_ids=[str(x) for x in selected_compare_ids],
+        available_result_ids=[str(x) for x in options],
+        max_size=6,
+    )
     if "analysis_compare_open" not in st.session_state:
         st.session_state["analysis_compare_open"] = False
     if toolbar3.button("打开对比 Drawer"):
@@ -267,11 +273,29 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
         has_missing_state=bool(query_result_id and str(query_result_id) not in set(options)),
     )
     toolbar3.markdown(f"已选 {len(effective_compare_ids)} 个")
+    if compare_truncated:
+        st.warning("最多比较 6 个结果，队列已按前 6 个标记。")
 
     compare_open = bool(st.session_state.get("analysis_compare_open", False))
     def _render_left(_col: Any) -> None:
         st.markdown("#### 结果流")
-        st.dataframe(format_dataframe_for_display(table_show_df), use_container_width=True, hide_index=True)
+        stream_df = build_result_stream_view(
+            table_df=table_op_df,
+            selected_result_id=detail_result_id,
+            compare_queue_ids=normalized_compare_ids,
+        )
+        display_cols = [
+            "factor_name",
+            "label_name",
+            "date_range",
+            "ic_ir",
+            "mean_ic",
+            "spread_ir",
+            "avg_daily_coverage",
+            "valid_days",
+        ]
+        display_cols = [c for c in display_cols if c in set(stream_df.columns)]
+        st.dataframe(format_dataframe_for_display(stream_df[display_cols]), use_container_width=True, hide_index=True)
 
     def _render_right(_col: Any) -> None:
         st.markdown("#### 分析画布")
