@@ -6,14 +6,6 @@ from qfrf.panel.components.task_forms import render_task_creation_forms
 from qfrf.panel.components.task_table import render_task_monitor_table
 
 
-class _NoopContext:
-    def __enter__(self) -> "_NoopContext":
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        return False
-
-
 def render_task_management_page(
     *,
     st_module: Any,
