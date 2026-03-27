@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from qfrf.panel.components.analysis_workspace import (
+    render_analysis_context_strip,
+    render_analysis_toolbar_strip,
+    render_analysis_workspace_shell,
+)
 from qfrf.panel.components.compare_drawer import render_compare_drawer
 
 
@@ -130,6 +135,15 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
         )
     else:
         date_default = (min_start.date(), max_end.date()) if pd.notna(min_start) and pd.notna(max_end) else ()
+    date_range_text = f"{date_default[0]}~{date_default[1]}" if isinstance(date_default, tuple) and len(date_default) == 2 else "-"
+    render_analysis_context_strip(
+        st_module=st,
+        date_range_text=str(date_range_text),
+        candidate_count=int(len(base_df)),
+        index_time_text=str(index.get("generated_at_utc", "")),
+        view_summary=f"{sort_by_default} desc",
+    )
+    render_analysis_toolbar_strip(st_module=st)
 
     factor_options = sorted({str(x) for x in base_df["factor_name"].dropna().astype(str).tolist()})
     label_options = sorted({str(x) for x in base_df["label_name"].dropna().astype(str).tolist()})
@@ -211,8 +225,6 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
         st.info("当前筛选下无可用结果。")
         return
 
-    st.dataframe(format_dataframe_for_display(table_show_df), use_container_width=True, hide_index=True)
-
     op_rows = table_op_df.to_dict(orient="records")
     latest_full_row_map = {str(r.get("result_id", "")): r for r in latest_rows if str(r.get("result_id", ""))}
     row_map = {str(r.get("result_id", "")): latest_full_row_map.get(str(r.get("result_id", "")), r) for r in op_rows if str(r.get("result_id", ""))}
@@ -256,18 +268,40 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
     toolbar3.markdown(f"已选 {len(effective_compare_ids)} 个")
 
     compare_open = bool(st.session_state.get("analysis_compare_open", False))
-    if mode == "compare" or compare_open:
-        render_compare_drawer(
-            st=st,
-            selected_result_ids=[str(x) for x in selected_compare_ids],
-            result_row_map=row_map,
-            load_detail_artifacts=load_detail_artifacts,
-            build_comparison_summary=build_comparison_summary,
-            build_metric_wide_dataframe=build_metric_wide_dataframe,
-            build_quantile_returns_chart_df=build_quantile_returns_chart_df,
-        )
-        if st.button("关闭对比 Drawer"):
-            st.session_state["analysis_compare_open"] = False
+    def _render_left(_col: Any) -> None:
+        st.markdown("#### 结果流")
+        st.dataframe(format_dataframe_for_display(table_show_df), use_container_width=True, hide_index=True)
+
+    def _render_right(_col: Any) -> None:
+        st.markdown("#### 分析画布")
+        if mode == "compare" or compare_open:
+            render_compare_drawer(
+                st=st,
+                selected_result_ids=[str(x) for x in selected_compare_ids],
+                result_row_map=row_map,
+                load_detail_artifacts=load_detail_artifacts,
+                build_comparison_summary=build_comparison_summary,
+                build_metric_wide_dataframe=build_metric_wide_dataframe,
+                build_quantile_returns_chart_df=build_quantile_returns_chart_df,
+            )
+            if st.button("关闭对比 Drawer"):
+                st.session_state["analysis_compare_open"] = False
+            if mode == "detail":
+                render_detail_page(
+                    st_module=st,
+                    index=index,
+                    selected_record=row_map.get(str(detail_result_id)),
+                    all_rows=all_rows,
+                    api=api,
+                )
+            return
+        if mode == "missing":
+            st.warning("缺失状态: 资源不存在或结果不可用。")
+            st.caption("请调整筛选参数，或到任务中心创建评估任务。")
+            return
+        if mode == "preload":
+            st.info("候选池总览：请从左侧结果流选择一个结果查看详情，或加入比较队列进入对比态。")
+            return
         if mode == "detail":
             render_detail_page(
                 st_module=st,
@@ -276,20 +310,5 @@ def render_analysis_page(*, st_module: Any, index: dict[str, object], task_cente
                 all_rows=all_rows,
                 api=api,
             )
-        return
-    if mode == "missing":
-        st.warning("缺失状态: 资源不存在或结果不可用。")
-        st.caption("请调整筛选参数，或到任务中心创建评估任务。")
-        return
-    if mode == "preload":
-        st.info("候选池总览：请从左侧结果流选择一个结果查看详情，或加入比较队列进入对比态。")
-        return
 
-    if mode == "detail":
-        render_detail_page(
-            st_module=st,
-            index=index,
-            selected_record=row_map.get(str(detail_result_id)),
-            all_rows=all_rows,
-            api=api,
-        )
+    render_analysis_workspace_shell(st_module=st, render_left=_render_left, render_right=_render_right)
