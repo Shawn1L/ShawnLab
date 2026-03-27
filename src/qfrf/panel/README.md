@@ -51,16 +51,17 @@ python -m streamlit run scripts/research_panel.py
 职责：
 
 - 页面状态编排
-- 左右工作区布局
 - 页面级 query params / session state 协调
+- 工作区结构组织
 
 当前页面语义：
 
 - `analysis_page`
-  - 左侧结果流
-  - 右侧分析画布
+  - 顶部上下文条 + 工具条
+  - 中部结果流
+  - 下方全宽分析画布
 - `detail_page`
-  - 承担右侧画布内的详情态 / 缺失态
+  - 承担分析画布内的详情态 / 缺失态
 - `task_management_page`
   - 左侧任务流
   - 右侧任务工作区
@@ -110,7 +111,7 @@ python -m streamlit run scripts/research_panel.py
 
 ### 因子分析页
 
-右侧分析画布有 4 种主要状态：
+分析画布有 4 种主要状态：
 
 1. `preload`
    - 未选中结果时显示候选池总览
@@ -126,6 +127,19 @@ python -m streamlit run scripts/research_panel.py
 ```text
 compare > detail > missing > preload
 ```
+
+### 详情入口
+
+- 结果流中直接展示 `result_id`
+- 支持 `?result_id=...` 深链接
+- 未显式选择时，默认展示当前结果流里 `IC IR` 最高的结果
+- 非法 `result_id` deep link 仍会进入缺失态，而不是被默认结果覆盖
+
+### Compare 入口
+
+- compare 入口直接嵌在结果流表格内
+- 勾选状态存放在 `analysis_compare_queue_ids`
+- 仍保留 `2-6` 条约束
 
 ### 任务管理页
 
@@ -203,13 +217,23 @@ pytest -q tests/panel/test_research_panel_phase3.py
 pytest -q tests/panel/test_task_management_workspace.py
 ```
 
+## 文档约定
+
+当前仓库中与 panel 直接相关、建议保留的说明文档只有：
+
+- 本 README
+- 仓库根 README 中的 panel 章节
+- `docs/superpowers/specs/2026-03-27-factor-panel-ux-issue-notes.md`
+
+过期的临时 review / plan / 中间态 redesign 文档不应继续堆积在最终提交里。
+
 ## 当前状态
 
 截至当前版本，panel 已完成：
 
 - 分析页工作台骨架重构
 - 预加载总览态
-- 结果流状态标记与比较队列收口
+- 结果流状态标记、`result_id` 详情入口与比较队列收口
 - 详情画布 / 对比画布 / 缺失态主路径稳定
 - 任务页 workspace 化
 - 统一主题接入

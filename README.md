@@ -188,7 +188,7 @@
   - 当前 `pytest --collect-only -q` 收集到 `55` 个用例
   - 其中回测测试位于 `tests/backtest/`
 
-### 10) 因子研究 Panel（Phase 1）
+### 10) 因子看板（当前）
 
 脚本：
 
@@ -196,20 +196,34 @@
 
 能力：
 
-- 自动扫描并识别 `artifacts` 下的 research / research_batch / coverage / backtest 产物
-- 生成与读取 `artifacts/panel/factor_result_index.json`
-- 索引包含冻结 schema（`schema_name=qfrf.factor_result_index`，`schema_version=1`）并兼容迁移旧格式
-- 索引默认路径随 `Artifacts Root` 变化（`<artifacts_root>/panel/factor_result_index.json`）
-- 总览默认展示每组参数的最新成功版本，并支持查看历史版本
-- 总览支持按 `ic_ir / mean_ic / spread_ir / monotonicity_score / avg_daily_coverage` 排序
-- 总览支持按因子、标签、分组数、时间区间、最小有效天数筛选，并支持低覆盖率灰显/过滤
-- 总览新增图表优先摘要区（Top 因子条形图 + 覆盖率/IC_IR 散点图）
-- 支持导出当前筛选结果为 CSV
-- 总览筛选状态持久化到 URL query 参数（可刷新、可分享链接）
-- 支持 `?result_id=...` 深链接直达详情（包含历史版本）
-- 详情页回测关联采用同 `factor_name + start_date + end_date` 的严格匹配，避免混入不兼容上下文
-- 单因子详情已支持版本切换，并展示 `daily IC/rank IC` 与 `rolling IC` 曲线
-- 可从总览进入基础详情并查看原始产物路径
+- 自动扫描并识别 `artifacts` 下的研究产物，并维护 `artifacts/panel/factor_result_index.json`
+- 主界面固定为两个工作区：
+  - `因子分析`
+  - `评估任务管理`
+- 主导航位于侧边栏；`artifacts root` 不再作为常驻输入暴露
+- `Refresh Index` 已收口到任务管理工作区内部
+- 因子分析页支持：
+  - 时间区间、因子、label、coverage、有效天数等筛选
+  - 候选池预加载画布
+  - 结果流内嵌 compare 勾选列
+  - `result_id` 作为详情入口
+  - 未显式选择时默认展示当前结果流中 `IC IR` 最高的结果
+  - 单结果详情 / 多结果对比 / 缺失态
+- 详情分析支持：
+  - 参数切换
+  - 历史版本切换
+  - `Rolling IC / Quantile Returns / Spread / Coverage Timeline`
+  - 专业术语悬浮解释
+- 任务管理页支持：
+  - `single_eval / batch_eval / coverage_report`
+  - 左侧任务流 + 右侧任务工作区
+  - 日志查看、重试、自动聚焦新任务
+- Panel 启动命令：
+  - `python -m streamlit run scripts/research_panel.py`
+
+更多 panel 说明见：
+
+- `src/qfrf/panel/README.md`
 
 ## 关键工程约束（当前）
 
